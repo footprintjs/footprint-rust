@@ -1,4 +1,6 @@
-use crate::{Bundle, Error, Result, State, Verb, Write, check_name};
+use crate::{
+    Attempt, Bundle, Context, Error, Result, Retry, State, Stream, Verb, Write, check_name,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -6,7 +8,13 @@ use std::collections::BTreeMap;
 pub struct Scope<'a> {
     base: &'a State,
     parent: Option<&'a State>,
+    pub(crate) ctx: Context,
     reads: Vec<String>,
+    pub(crate) answers: std::collections::VecDeque<Value>,
+    calls: usize,
+    read_attempts: Vec<String>,
+    hidden: Vec<String>,
+    pub(crate) stop: bool,
     pub(crate) pending: Pending,
 }
 
@@ -15,18 +23,26 @@ pub(crate) struct Pending {
     // None is a deletion. Some(Value::Null) is a present JSON null.
     changes: BTreeMap<String, Option<Value>>,
     pub bundle: Option<Bundle>,
+    pub stop: bool,
+    pub question: Option<Value>,
 }
 
 impl<'a> Scope<'a> {
-    pub(crate) fn new(base: &'a State, parent: Option<&'a State>, id: Option<String>) -> Self {
-        let bundle = id.map(|runtime_stage_id| Bundle {
-            runtime_stage_id,
+    pub(crate) fn new(base: &'a State, parent: Option<&'a State>, ctx: Context) -> Self {
+        let bundle = ctx.options.recording.then(|| Bundle {
+            runtime_stage_id: ctx.id.clone(),
             ..Bundle::default()
         });
         Self {
             base,
             parent,
+            hidden: ctx.hidden(),
+            ctx,
+            stop: false,
             reads: vec![],
+            answers: Default::default(),
+            calls: 0,
+            read_attempts: vec![],
             pending: Pending {
                 bundle,
                 ..Pending::default()
@@ -34,6 +50,193 @@ impl<'a> Scope<'a> {
         }
     }
 
+    pub(crate) fn finish(mut self) -> Pending {
+        self.pending.stop = self.stop;
+        if let Some(b) = &mut self.pending.bundle {
+            // A resumed stage can reissue an earlier write. Retain only net
+            // changes relative to this placement's own committed state.
+            b.trace.retain(|row| {
+                let k = &row.path;
+                let new = self.pending.changes.get(k).and_then(Option::as_ref);
+                if new == self.base.get(k) {
+                    b.overwrite.remove(k);
+                    b.updates.remove(k);
+                    false
+                } else {
+                    true
+                }
+            });
+            for row in &mut b.trace {
+                if self
+                    .hidden
+                    .iter()
+                    .chain(&self.ctx.options.redacted_keys)
+                    .any(|s| s == &row.path)
+                    && row.verb != Verb::Delete
+                {
+                    row.derivation = None;
+                    b.redacted_paths.push(row.path.clone());
+                    if let Some(v) = b.overwrite.get_mut(&row.path) {
+                        *v = json!("REDACTED")
+                    }
+                    if let Some(v) = b.updates.get_mut(&row.path) {
+                        *v = json!("REDACTED")
+                    }
+                }
+            }
+            for fields in [&mut b.overwrite, &mut b.updates] {
+                for v in fields.values_mut() {
+                    crate::inspect::mask(v, &self.hidden);
+                }
+            }
+        }
+        self.pending
+    }
+    pub(crate) fn masked(&self, key: &str) -> bool {
+        self.hidden
+            .iter()
+            .chain(self.ctx.options.redacted_keys.iter())
+            .any(|s| s == key)
+    }
+    pub fn set_redacted(&mut self, key: &str, value: impl Into<Value>) -> Result<()> {
+        self.ctx.hide(key);
+        self.hidden.push(key.to_owned());
+        self.set(key, value)
+    }
+    pub(crate) fn mark(&mut self, src: &str) {
+        if let Some(b) = &mut self.pending.bundle
+            && !b.untracked_sources.iter().any(|s| s == src)
+        {
+            b.untracked_sources.push(src.into())
+        }
+    }
+    pub fn args(&mut self) -> &Value {
+        self.mark("args");
+        self.ctx.input()
+    }
+    pub fn env(&mut self) -> &State {
+        self.mark("env");
+        &self.ctx.options.env
+    }
+    pub fn context(&self) -> &Context {
+        &self.ctx
+    }
+    pub fn attempt(&self) -> &Attempt {
+        self.ctx.attempt()
+    }
+    pub fn call<T>(
+        &mut self,
+        target: &str,
+        retry: &Retry,
+        mut f: impl FnMut(&Context) -> Result<T>,
+    ) -> Result<T> {
+        if target.trim().is_empty() {
+            return Err(Error("empty call target".into()));
+        }
+        self.calls += 1;
+        let mut last = 0;
+        let result = self.ctx.attempts("call", target, retry, |call| {
+            last = call.attempt().number;
+            f(call)
+        });
+        if let Some(b) = &mut self.pending.bundle {
+            let inputs = b
+                .outside_inputs
+                .get_or_insert_with(|| json!({"call":{"targets":[]}}));
+            if let Some(targets) = inputs["call"]["targets"].as_array_mut()
+                && !targets.iter().any(|t| t == target)
+            {
+                targets.push(json!(target))
+            }
+            if result.is_ok() {
+                self.read_attempts.push(format!(
+                    "{}@{}.{}@{}",
+                    self.ctx.id,
+                    self.ctx.attempt().number,
+                    self.calls,
+                    last
+                ))
+            }
+        }
+        result
+    }
+    /// Use with `?` inside a sequential stage. On resume the body re-enters
+    /// from the beginning, so code preceding the question must be idempotent.
+    pub fn interrupt(&mut self, question: impl Into<Value>) -> Result<Value> {
+        if let Some(answer) = self.answers.pop_front() {
+            return Ok(answer);
+        }
+        self.pending.question.get_or_insert_with(|| question.into());
+        Err(Error("interrupted stage".into()))
+    }
+    pub fn break_flow(&mut self, reason: &str) {
+        self.stop = true;
+        self.ctx.emit(crate::EventKind::Break, json!(reason))
+    }
+    pub fn emit(&self, name: &str, data: Value) {
+        self.ctx
+            .emit(crate::EventKind::Emit, json!({"name":name,"payload":data}))
+    }
+    pub fn debug(&self, key: &str, value: Value) {
+        self.ctx.emit(crate::EventKind::Debug, json!({(key):value}))
+    }
+    pub fn log(&self, message: Value) {
+        self.ctx.emit(crate::EventKind::Log, message)
+    }
+    pub fn metric(&self, key: &str, value: Value) {
+        self.ctx
+            .emit(crate::EventKind::Metric, json!({(key):value}))
+    }
+    pub fn eval(&self, key: &str, value: Value) {
+        self.ctx.emit(crate::EventKind::Eval, json!({(key):value}))
+    }
+    pub fn error(&self, key: &str, value: Value) {
+        self.ctx.emit(crate::EventKind::Error, json!({(key):value}))
+    }
+    pub fn token(&self, token: impl Into<Value>) -> Result<()> {
+        self.ctx.check()?;
+        self.ctx.stream(Stream::Token(token.into()));
+        Ok(())
+    }
+    pub fn batch_array(&mut self, key: &str, update: impl FnOnce(&mut Vec<Value>)) -> Result<()> {
+        let mut arr = self
+            .read(key)?
+            .as_array()
+            .ok_or_else(|| Error(format!("expected array {key}")))?
+            .clone();
+        update(&mut arr);
+        self.set(key, arr)
+    }
+    pub fn set_path(&mut self, path: &str, mut value: Value) -> Result<()> {
+        let mut parts = path.split('.');
+        let key = parts.next().unwrap_or_default();
+        if !path.contains('.') {
+            return self.set(key, value);
+        }
+        for segment in parts.rev() {
+            check_name(segment)?;
+            value = json!({(segment):value})
+        }
+        self.merge(key, value)
+    }
+    pub fn get(&mut self, key: &str) -> Option<&Value> {
+        self.track(key);
+        self.lookup(key)
+    }
+    fn track(&mut self, key: &str) {
+        if self.ctx.options.track_reads
+            && self.pending.bundle.is_some()
+            && !self.reads.iter().any(|r| r == key)
+        {
+            self.reads.push(key.into());
+        }
+        if !self.ctx.options.observers.is_empty() {
+            self.ctx.emit(
+                crate::EventKind::Read,
+                json!({"key":key,"present":self.lookup(key).is_some()}),
+            )
+        }
+    }
     fn lookup(&self, key: &str) -> Option<&Value> {
         match self.pending.changes.get(key) {
             Some(change) => change.as_ref(),
@@ -43,17 +246,15 @@ impl<'a> Scope<'a> {
 
     /// A dotted read contributes its root key once to subsequent writes in this stage.
     pub fn read(&mut self, path: &str) -> Result<&Value> {
+        self.lookup_path(path)
+            .ok_or_else(|| Error(format!("missing state path {path}")))
+    }
+
+    pub(crate) fn lookup_path(&mut self, path: &str) -> Option<&Value> {
         let mut parts = path.split('.');
-        let key = parts.next().unwrap_or_default();
-        if self.pending.bundle.is_some() && !self.reads.iter().any(|r| r == key) {
-            self.reads.push(key.into());
-        }
-        let missing = || Error(format!("missing state path {path}"));
-        let mut value = self.lookup(key).ok_or_else(missing)?;
-        for part in parts {
-            value = value.get(part).ok_or_else(missing)?;
-        }
-        Ok(value)
+        let key = parts.next()?;
+        self.track(key);
+        descend(self.lookup(key)?, parts)
     }
 
     pub fn integer(&mut self, path: &str) -> Result<i64> {
@@ -70,15 +271,9 @@ impl<'a> Scope<'a> {
         self.write(key, Verb::Delete, None, None)
     }
 
-    /// Recursively merge object fields. Array-valued fields are outside this trial.
+    /// Merge object fields and use ordered union for array patches.
     pub fn merge(&mut self, key: &str, patch: Value) -> Result<()> {
-        if !patch.is_object() {
-            return Err(Error("merge requires an object patch".into()));
-        }
-        let mut value = self.lookup(key).cloned().unwrap_or_else(|| json!({}));
-        if !value.is_object() {
-            return Err(Error(format!("{key} is not an object")));
-        }
+        let mut value = self.lookup(key).cloned().unwrap_or(Value::Null);
         merge_fields(&mut value, &patch)?;
         self.write(key, Verb::Merge, Some(value), Some(patch))
     }
@@ -106,6 +301,13 @@ impl<'a> Scope<'a> {
         delta: Option<Value>,
     ) -> Result<()> {
         check_name(key)?;
+        if self.ctx.input().get(key).is_some() && self.parent.is_none() {
+            return Err(Error(format!("cannot write to readonly input key {key}")));
+        }
+        if !self.ctx.options.observers.is_empty() {
+            self.ctx
+                .emit(crate::EventKind::Write, json!({"key":key,"verb":verb}))
+        }
         if let Some(b) = &mut self.pending.bundle {
             // A second change to one path or a copy from the parent needs the full
             // new value. A tail or patch alone would be relative to the wrong base.
@@ -137,6 +339,8 @@ impl<'a> Scope<'a> {
                 path: key.into(),
                 verb,
                 read_keys: self.reads.clone(),
+                read_attempts: self.read_attempts.clone(),
+                derivation: None,
             });
         }
         self.pending.changes.insert(key.into(), value);
@@ -144,7 +348,20 @@ impl<'a> Scope<'a> {
     }
 }
 
-fn merge_fields(target: &mut Value, patch: &Value) -> Result<()> {
+pub(crate) fn descend<'v, 'p>(
+    value: &'v Value,
+    mut path: impl Iterator<Item = &'p str>,
+) -> Option<&'v Value> {
+    path.try_fold(value, |v, part| {
+        if v.is_array() {
+            v.get(part.parse::<usize>().ok()?)
+        } else {
+            v.get(part)
+        }
+    })
+}
+
+pub(crate) fn merge_fields(target: &mut Value, patch: &Value) -> Result<()> {
     match patch {
         Value::Object(fields) => {
             if !target.is_object() {
@@ -154,10 +371,14 @@ fn merge_fields(target: &mut Value, patch: &Value) -> Result<()> {
                 merge_fields(&mut target[key], field)?;
             }
         }
-        Value::Array(_) => {
-            return Err(Error(
-                "array merge is unsupported; use append or set".into(),
-            ));
+        Value::Array(incoming) => {
+            let mut merged = Vec::new();
+            for v in target.as_array().into_iter().flatten().chain(incoming) {
+                if v.is_array() || v.is_object() || !merged.contains(v) {
+                    merged.push(v.clone());
+                }
+            }
+            *target = Value::Array(merged);
         }
         _ => *target = patch.clone(),
     }
@@ -198,6 +419,9 @@ impl Pending {
 
     fn namespace(&mut self, branch: &str) {
         if let Some(b) = &mut self.bundle {
+            for path in &mut b.redacted_paths {
+                *path = format!("runs\u{1f}{branch}\u{1f}{path}");
+            }
             for row in &mut b.trace {
                 row.path = format!("runs\u{1f}{branch}\u{1f}{}", row.path);
             }

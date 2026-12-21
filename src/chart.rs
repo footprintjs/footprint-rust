@@ -1,0 +1,412 @@
+//! Typed flowcharts. Application values move between stages directly. Only
+//! a projection is serialized for the record, and only when recording is on.
+use crate::execution::{Machine, check_unique, drive_with};
+use crate::scope::Pending;
+use crate::{Context, Error, EventKind, Node, Options, Result, Retry, Run, Scope, State};
+use serde::Serialize;
+use serde_json::json;
+use std::{
+    collections::HashSet,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+};
+
+/// The output is the original Rust value, even if the record contains only
+/// an application-defined projection of it.
+#[derive(Debug)]
+pub struct Execution<T> {
+    pub output: T,
+    pub run: Run,
+}
+
+struct Session<'a> {
+    run: &'a mut Run,
+    machine: &'a mut Machine,
+    source: Option<String>,
+    prefix: String,
+    depth: usize,
+}
+
+type Plan<'a, I, O> = Box<dyn Fn(&mut Session<'_>, I) -> Result<O> + Send + Sync + 'a>;
+
+/// A reusable, typed chart from I to O. Borrowed application data can live
+/// for the chart's lifetime. Each combinator checks its edge at compile time.
+///
+/// ```
+/// use footprint_rs::{Chart, Result};
+/// let chart = Chart::new()
+///     .then("square", |x: i32| Ok(x * x))
+///     .then("label", |x| Ok(x.to_string()));
+/// let result = chart.run(6)?;
+/// assert_eq!(result.output, "36");
+/// # Ok::<(), footprint_rs::Error>(())
+/// ```
+///
+/// ```compile_fail
+/// use footprint_rs::Chart;
+/// let chart = Chart::new()
+///     .then("square", |x: i32| Ok(x * x))
+///     .then("label", |wrong: String| Ok(wrong.len()));
+/// ```
+#[must_use]
+pub struct Chart<'a, I, O = I> {
+    plan: Plan<'a, I, O>,
+    nodes: Vec<Node>,
+}
+impl<'a, I: 'a> Default for Chart<'a, I> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl<'a, I: 'a> Chart<'a, I> {
+    pub fn new() -> Self {
+        Self {
+            plan: Box::new(|_, input| Ok(input)),
+            nodes: vec![],
+        }
+    }
+}
+
+impl<'a, I: 'a, O: 'a> Chart<'a, I, O> {
+    fn append<T: 'a>(
+        self,
+        node: Node,
+        next: impl Fn(&mut Session<'_>, O) -> Result<T> + Send + Sync + 'a,
+    ) -> Chart<'a, I, T> {
+        let Self { plan, mut nodes } = self;
+        nodes.push(node);
+        Chart {
+            nodes,
+            plan: Box::new(move |session, input| {
+                let current = plan(session, input)?;
+                next(session, current)
+            }),
+        }
+    }
+    /// Move the previous stage's result into a new stage. No Clone or
+    /// Deserialize bound is required on the value moving across the edge.
+    pub fn then<T: Serialize + 'a>(
+        self,
+        id: &str,
+        step: impl Fn(O) -> Result<T> + Send + Sync + 'a,
+    ) -> Chart<'a, I, T> {
+        let name = id.to_owned();
+        self.append(Node::new(id, "stage"), move |s, value| {
+            let ctx = s.next(&name)?;
+            let out = step(value)?;
+            s.save(&name, ctx, &out)?;
+            Ok(out)
+        })
+    }
+    /// Retain native objects (including non-serializable ones) on the edge,
+    /// recording only a small user-selected description of the result.
+    pub fn then_projected<T: 'a, P: Serialize>(
+        self,
+        id: &str,
+        step: impl Fn(O) -> Result<T> + Send + Sync + 'a,
+        project: impl Fn(&T) -> P + Send + Sync + 'a,
+    ) -> Chart<'a, I, T> {
+        let name = id.to_owned();
+        self.append(Node::new(id, "stage"), move |s, value| {
+            let ctx = s.next(&name)?;
+            let out = step(value)?;
+            if ctx.options.recording {
+                s.save(&name, ctx, &project(&out))?
+            } else {
+                ctx.check()?
+            }
+            Ok(out)
+        })
+    }
+    /// Poll an async stage with the executor's cancellation and deadline checks.
+    pub fn then_async<T: Serialize + 'a>(
+        self,
+        id: &str,
+        step: impl AsyncFn(O) -> Result<T> + Send + Sync + 'a,
+    ) -> Chart<'a, I, T> {
+        let name = id.to_owned();
+        self.append(Node::new(id, "stage"), move |s, value| {
+            let ctx = s.next(&name)?;
+            let output = crate::tasks::wait(&ctx, step(value))?;
+            s.save(&name, ctx, &output)?;
+            Ok(output)
+        })
+    }
+
+    /// Compose another typed chart in this scope, retaining its stage names.
+    pub fn pipe<T: 'a>(self, next: Chart<'a, O, T>) -> Chart<'a, I, T> {
+        let Self { plan, mut nodes } = self;
+        nodes.extend(next.nodes);
+        Chart {
+            nodes,
+            plan: Box::new(move |s, v| {
+                let value = plan(s, v)?;
+                (next.plan)(s, value)
+            }),
+        }
+    }
+
+    /// Mount a typed chart with a private record and a single typed return.
+    /// Its input moves directly into the child. No deserialization is involved.
+    pub fn subchart<T: Serialize + 'a>(self, id: &str, child: Chart<'a, O, T>) -> Chart<'a, I, T> {
+        let name = id.to_owned();
+        let mut node = Node::new(id, "subflow");
+        node.children = child.nodes;
+        self.append(node, move |s, value| {
+            let ctx = s.next(&name)?;
+            if s.depth >= ctx.options.max_depth {
+                return Err(Error("subflow depth exceeded".into()));
+            }
+            let mut inner = Run::default();
+            let child_ctx = s.machine.root.child(&ctx.id);
+            if let Some(log) = &child_ctx.log {
+                log.open(&inner.record.initial_state, Some(&name))?
+            }
+            let outer = std::mem::replace(&mut s.machine.root, child_ctx);
+            let result = (child.plan)(
+                &mut Session {
+                    run: &mut inner,
+                    machine: s.machine,
+                    source: None,
+                    prefix: format!("{}{name}/", s.prefix),
+                    depth: s.depth + 1,
+                },
+                value,
+            );
+            let child_ctx = std::mem::replace(&mut s.machine.root, outer);
+            if let Some(log) = &child_ctx.log {
+                log.close(if result.is_ok() { "ok" } else { "failed" })?
+            }
+            let output = result?;
+            s.run.keep_child(&name, inner);
+            s.save(&name, ctx.clone(), &output)?;
+            s.run.phase(&ctx, crate::Phase::Exit)?;
+            Ok(output)
+        })
+    }
+
+    /// Retryable work borrows its input so each attempt sees the same value.
+    pub fn retry<T: Serialize + 'a>(
+        self,
+        id: &str,
+        policy: Retry,
+        step: impl Fn(&O, &Context) -> Result<T> + Send + Sync + 'a,
+    ) -> Chart<'a, I, T> {
+        let name = id.to_owned();
+        self.append(Node::new(id, "stage"), move |s, value| {
+            let ctx = s.next(&name)?;
+            let out = ctx.attempts("stage", &name, &policy, |c| step(&value, c))?;
+            s.save(&name, ctx, &out)?;
+            Ok(out)
+        })
+    }
+    /// Route an owned input down exactly one arm. Both arms must converge
+    /// to the same Rust type. An enum can represent distinct business outcomes.
+    pub fn branch<T: Serialize + 'a>(
+        self,
+        id: &str,
+        condition: impl Fn(&O) -> bool + Send + Sync + 'a,
+        yes: (&str, impl Fn(O) -> Result<T> + Send + Sync + 'a),
+        no: (&str, impl Fn(O) -> Result<T> + Send + Sync + 'a),
+    ) -> Chart<'a, I, T> {
+        let (name, first, second) = (id.to_owned(), yes.0.to_owned(), no.0.to_owned());
+        let mut node = Node::new(id, "decider");
+        node.children = vec![Node::new(&first, "stage"), Node::new(&second, "stage")];
+        self.append(node, move |s, value| {
+            let ctx = s.next(&name)?;
+            let take = condition(&value);
+            let selected = if take { &first } else { &second };
+            s.run.invoke(&ctx, |scope| {
+                track(scope, s.source.as_deref());
+                Ok(())
+            })?;
+            ctx.emit(EventKind::Branch, json!({"selected":selected}));
+            let skipped = if take { &second } else { &first };
+            ctx.emit(
+                EventKind::Skipped,
+                json!({"stage":skipped,"paths":[skipped]}),
+            );
+            let ctx = s.next(selected)?;
+            let output = if take { yes.1(value)? } else { no.1(value)? };
+            s.save(selected, ctx, &output)?;
+            Ok(output)
+        })
+    }
+    /// Both arms borrow one input. Results are returned in declaration
+    /// order as a heterogeneous tuple. Commits follow completion order.
+    pub fn fork<L: Serialize + Send + 'a, R: Serialize + 'a>(
+        self,
+        left: (&str, impl Fn(&O) -> Result<L> + Send + Sync + 'a),
+        right: (&str, impl Fn(&O) -> Result<R> + Send + Sync + 'a),
+    ) -> Chart<'a, I, (L, R)>
+    where
+        O: Sync,
+    {
+        let (a, b) = (left.0.to_owned(), right.0.to_owned());
+        let mut node = Node::new("fork", "fork");
+        node.children = vec![Node::new(&a, "stage"), Node::new(&b, "stage")];
+        self.append(node, move |s, value| {
+            let ca = s.next(&a)?;
+            let cb = s.next(&b)?;
+            let state = &s.run.state;
+            let source = s.source.as_deref();
+            let finished = AtomicBool::new(false);
+            let (x, y, first) = thread::scope(|scope| -> Result<_> {
+                let worker = thread::Builder::new()
+                    .spawn_scoped(scope, || {
+                        let result = prepare_branch(state, source, &a, &ca, || left.1(&value));
+                        finished.store(true, Ordering::Release);
+                        result
+                    })
+                    .map_err(|e| Error(e.to_string()))?;
+                let y = prepare_branch(state, source, &b, &cb, || right.1(&value));
+                let first = finished.load(Ordering::Acquire);
+                let x = worker
+                    .join()
+                    .map_err(|_| Error("fork worker panicked".into()))?;
+                Ok((x?, y?, first))
+            })?;
+            s.machine.root.check()?;
+            if first {
+                s.run.commit_branch(&a, &ca, x.1)?;
+                s.run.commit_branch(&b, &cb, y.1)?;
+            } else {
+                s.run.commit_branch(&b, &cb, y.1)?;
+                s.run.commit_branch(&a, &ca, x.1)?;
+            }
+            s.source = Some("runs".into());
+            Ok((x.0, y.0))
+        })
+    }
+    /// Execute at least once. The result of each pass becomes the next
+    /// pass's input. The executor's iteration and cancellation limits apply.
+    pub fn repeat_until(
+        self,
+        id: &str,
+        step: impl Fn(O) -> Result<O> + Send + Sync + 'a,
+        done: impl Fn(&O) -> bool + Send + Sync + 'a,
+    ) -> Self
+    where
+        O: Serialize,
+    {
+        let name = id.to_owned();
+        let mut node = Node::new(id, "loop");
+        node.loop_target = Some(name.clone());
+        self.append(node, move |s, mut value| {
+            loop {
+                let ctx = s.next(&name)?;
+                value = step(value)?;
+                let stop = done(&value);
+                s.save(&name, ctx.clone(), &value)?;
+                ctx.emit(EventKind::Loop, json!({"target":name,"repeat":!stop}));
+                if stop {
+                    return Ok(value);
+                }
+            }
+        })
+    }
+    pub fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+    pub fn to_mermaid(&self) -> String {
+        crate::inspect::diagram(&self.nodes)
+    }
+    pub fn run(&self, input: I) -> Result<Execution<O>> {
+        self.run_with(input, Options::default())
+    }
+    pub fn run_with(&self, input: I, options: Options) -> Result<Execution<O>> {
+        validate(&self.nodes)?;
+        if options.validate_input.is_some() || options.input != json!({}) {
+            return Err(Error(
+                "use the typed chart input and validate it in the first stage".into(),
+            ));
+        }
+        let mut output = None;
+        let outcome = drive_with(None, options, None, |run, machine| {
+            let mut s = Session {
+                run,
+                machine,
+                source: None,
+                prefix: String::new(),
+                depth: 0,
+            };
+            output = Some((self.plan)(&mut s, input)?);
+            Ok(())
+        })
+        .map_err(|f| f.error)?;
+        Ok(Execution {
+            output: output.expect("completed plan"),
+            run: outcome.complete()?,
+        })
+    }
+}
+
+fn validate(nodes: &[Node]) -> Result<()> {
+    let mut ids = HashSet::new();
+    for n in nodes {
+        if n.kind != "fork" {
+            check_unique(&mut ids, &n.id)?
+        }
+        if n.kind == "subflow" {
+            validate(&n.children)?
+        } else {
+            for branch in &n.children {
+                check_unique(&mut ids, &branch.id)?
+            }
+        }
+    }
+    if ids.contains("runs") {
+        return Err(Error("runs is reserved for fork results".into()));
+    }
+    Ok(())
+}
+
+fn track(scope: &mut Scope<'_>, source: Option<&str>) {
+    if let Some(name) = source {
+        scope.get(name);
+    } else {
+        scope.mark("args")
+    }
+}
+impl Session<'_> {
+    fn next(&mut self, id: &str) -> Result<Context> {
+        self.machine.next(&self.prefix, id)
+    }
+    fn save<T: Serialize>(&mut self, id: &str, ctx: Context, output: &T) -> Result<()> {
+        ctx.check()?;
+        if !ctx.options.recording {
+            return Ok(());
+        }
+        let mut scope = Scope::new(&self.run.state, None, ctx.clone());
+        track(&mut scope, self.source.as_deref());
+        scope.set(id, crate::typed::encode(output)?)?;
+        self.run.commit(&ctx, scope.finish())?;
+        self.source = Some(id.to_owned());
+        Ok(())
+    }
+}
+
+fn prepare_branch<T: Serialize>(
+    state: &State,
+    source: Option<&str>,
+    name: &str,
+    ctx: &Context,
+    body: impl FnOnce() -> Result<T>,
+) -> Result<(T, Pending)> {
+    ctx.check()?;
+    let output = body()?;
+    ctx.check()?;
+    if !ctx.options.recording {
+        return Ok((output, Pending::default()));
+    }
+    let empty = State::new();
+    let local = state
+        .get("runs")
+        .and_then(|r| r.get(name))
+        .and_then(|v| v.as_object())
+        .unwrap_or(&empty);
+    let mut scope = Scope::new(local, Some(state), ctx.clone());
+    track(&mut scope, source);
+    scope.set("value", crate::typed::encode(&output)?)?;
+    Ok((output, scope.finish()))
+}

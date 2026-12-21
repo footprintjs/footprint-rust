@@ -1,4 +1,7 @@
-# Rust trial results
+# Rust 0.1 trial results
+
+These figures describe the original prototype at `be70034`. See
+[the current coverage and benchmark](PARITY.md) for version 0.2.
 
 On Apple Silicon with Rust 1.100.1, the Rust engine passed **9 of 9 shared
 cases**. The unchanged reference runner used footprintjs 15.3.0 and foottrace

@@ -9,22 +9,24 @@ pub struct Scope<'a> {
     base: &'a State,
     parent: Option<&'a State>,
     pub(crate) ctx: Context,
-    reads: Vec<String>,
+    pub(crate) reads: Vec<String>,
+    sources: usize,
     pub(crate) answers: std::collections::VecDeque<Value>,
     calls: usize,
-    read_attempts: Vec<String>,
+    pub(crate) read_attempts: Vec<String>,
     hidden: Vec<String>,
     pub(crate) stop: bool,
     pub(crate) pending: Pending,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Pending {
     // None is a deletion. Some(Value::Null) is a present JSON null.
     changes: BTreeMap<String, Option<Value>>,
     pub bundle: Option<Bundle>,
     pub stop: bool,
     pub question: Option<Value>,
+    pub children: Vec<(String, crate::Run)>,
 }
 
 impl<'a> Scope<'a> {
@@ -40,6 +42,7 @@ impl<'a> Scope<'a> {
             ctx,
             stop: false,
             reads: vec![],
+            sources: 0,
             answers: Default::default(),
             calls: 0,
             read_attempts: vec![],
@@ -59,6 +62,16 @@ impl<'a> Scope<'a> {
                 let k = &row.path;
                 let new = self.pending.changes.get(k).and_then(Option::as_ref);
                 if new == self.base.get(k) {
+                    if self.ctx.options.capture.evaluations && row.verb == Verb::Set {
+                        let masked = self
+                            .hidden
+                            .iter()
+                            .any(|p| crate::inspect::matches_key(p, k));
+                        self.ctx.emit(
+                            crate::EventKind::Eval,
+                            json!({"unchangedSet":k,"readKeys":row.read_keys,"masked":masked}),
+                        );
+                    }
                     b.overwrite.remove(k);
                     b.updates.remove(k);
                     false
@@ -67,11 +80,21 @@ impl<'a> Scope<'a> {
                 }
             });
             for row in &mut b.trace {
+                if row.verb == Verb::Set
+                    && self.ctx.options.encoding == crate::Encoding::Delta
+                    && let Some(old) = self.base.get(&row.path).and_then(Value::as_array)
+                    && let Some(Value::Array(current)) = b.overwrite.get_mut(&row.path)
+                    && current.len() > old.len()
+                    && current.starts_with(old)
+                {
+                    current.drain(..old.len());
+                    row.verb = Verb::Append;
+                }
                 if self
                     .hidden
                     .iter()
                     .chain(&self.ctx.options.redacted_keys)
-                    .any(|s| s == &row.path)
+                    .any(|s| crate::inspect::matches_key(s, &row.path))
                     && row.verb != Verb::Delete
                 {
                     row.derivation = None;
@@ -85,8 +108,8 @@ impl<'a> Scope<'a> {
                 }
             }
             for fields in [&mut b.overwrite, &mut b.updates] {
-                for v in fields.values_mut() {
-                    crate::inspect::mask(v, &self.hidden);
+                for (k, v) in fields {
+                    crate::inspect::mask_field(k, v, &self.hidden);
                 }
             }
         }
@@ -96,11 +119,48 @@ impl<'a> Scope<'a> {
         self.hidden
             .iter()
             .chain(self.ctx.options.redacted_keys.iter())
-            .any(|s| s == key)
+            .any(|s| crate::inspect::matches_key(s, key))
+    }
+    pub(crate) fn alias(&mut self, from: &str, to: &str) {
+        for key in self.ctx.hidden() {
+            if crate::inspect::matches_key(&key, from) {
+                self.hide(to)
+            }
+            if let Some(tail) = key.strip_prefix(from).filter(|s| s.starts_with('.')) {
+                self.hide(&format!("{to}{tail}"))
+            }
+        }
+    }
+    pub(crate) fn hide(&mut self, key: &str) {
+        self.ctx.hide(key);
+        if !self.masked(key) {
+            self.hidden.push(key.to_owned())
+        }
+    }
+    pub(crate) fn map_field(
+        &mut self,
+        key: &str,
+        value: Value,
+        mode: crate::ArrayMerge,
+    ) -> Result<()> {
+        if mode == crate::ArrayMerge::Concat
+            && value.is_array()
+            && self.lookup(key).is_some_and(Value::is_array)
+        {
+            return self.append(key, value.as_array().unwrap().clone());
+        }
+        if let Value::Object(fields) = &value {
+            if fields.is_empty() {
+                return Ok(());
+            }
+            let mut old = self.get(key).cloned().unwrap_or(Value::Null);
+            crate::mapping::mapped_value(&mut old, value);
+            return self.set(key, old);
+        }
+        self.set(key, value)
     }
     pub fn set_redacted(&mut self, key: &str, value: impl Into<Value>) -> Result<()> {
-        self.ctx.hide(key);
-        self.hidden.push(key.to_owned());
+        self.hide(key);
         self.set(key, value)
     }
     pub(crate) fn mark(&mut self, src: &str) {
@@ -135,7 +195,14 @@ impl<'a> Scope<'a> {
         }
         self.calls += 1;
         let mut last = 0;
-        let result = self.ctx.attempts("call", target, retry, |call| {
+        let mut caller = self.ctx.clone();
+        caller.attempt.series = format!(
+            "{}@{}.{}",
+            self.ctx.id,
+            self.ctx.attempt().number,
+            self.calls
+        );
+        let result = caller.attempts("call", target, retry, |call| {
             last = call.attempt().number;
             f(call)
         });
@@ -174,6 +241,9 @@ impl<'a> Scope<'a> {
         self.ctx.emit(crate::EventKind::Break, json!(reason))
     }
     pub fn emit(&self, name: &str, data: Value) {
+        if self.ctx.check().is_err() {
+            return;
+        }
         self.ctx
             .emit(crate::EventKind::Emit, json!({"name":name,"payload":data}))
     }
@@ -230,12 +300,34 @@ impl<'a> Scope<'a> {
         {
             self.reads.push(key.into());
         }
+        let cap = &self.ctx.options.capture;
         if !self.ctx.options.observers.is_empty() {
-            self.ctx.emit(
-                crate::EventKind::Read,
-                json!({"key":key,"present":self.lookup(key).is_some()}),
-            )
+            let v = self.lookup(key);
+            if cap.reads != crate::Retention::Off {
+                self.ctx.emit(crate::EventKind::Read,json!({"key":key,"present":v.is_some(),"observation":self.observed(key,v,cap.reads)}))
+            }
+            if cap.sources > 0 && v.is_some_and(|v| !v.is_object() && !v.is_array()) {
+                self.sources += 1;
+                if self.sources <= cap.sources {
+                    self.ctx.emit(
+                        crate::EventKind::Source,
+                        json!({"key":key,"occurrence":self.sources}),
+                    )
+                } else if self.sources == cap.sources + 1 {
+                    self.ctx
+                        .emit(crate::EventKind::Gap, json!({"reason":"source-limit"}))
+                }
+            }
         }
+    }
+    pub fn peek(&self, key: &str) -> Option<&Value> {
+        self.lookup(key)
+    }
+    pub(crate) fn visible_layers(&self) -> impl Iterator<Item = &State> {
+        self.parent.into_iter().chain(std::iter::once(self.base))
+    }
+    pub(crate) fn changed_keys(&self) -> impl Iterator<Item = &String> {
+        self.pending.changes.keys()
     }
     fn lookup(&self, key: &str) -> Option<&Value> {
         match self.pending.changes.get(key) {
@@ -254,6 +346,46 @@ impl<'a> Scope<'a> {
         let mut parts = path.split('.');
         let key = parts.next()?;
         self.track(key);
+        if self.ctx.options.capture.nested_reads {
+            let mut name = key.to_owned();
+            let mut current = self.lookup(key)?;
+            let mut additional = Vec::new();
+            let mut found = true;
+            for p in parts.clone() {
+                let Some(v) = descend(current, std::iter::once(p)) else {
+                    found = false;
+                    break;
+                };
+                name.push('\u{1f}');
+                name.push_str(p);
+                if !self.reads.contains(&name) {
+                    additional.push(name.clone())
+                }
+                current = v;
+            }
+            if found
+                && self.ctx.options.capture.sources > 0
+                && !self.ctx.options.observers.is_empty()
+                && !current.is_object()
+                && !current.is_array()
+                && name != key
+            {
+                self.sources += 1;
+                let limit = self.ctx.options.capture.sources;
+                if self.sources <= limit {
+                    self.ctx.emit(
+                        crate::EventKind::Source,
+                        json!({"key":name,"occurrence":self.sources}),
+                    )
+                } else if self.sources == limit + 1 {
+                    self.ctx
+                        .emit(crate::EventKind::Gap, json!({"reason":"source-limit"}))
+                }
+            }
+            if self.ctx.options.track_reads && self.pending.bundle.is_some() {
+                self.reads.extend(additional);
+            }
+        }
         descend(self.lookup(key)?, parts)
     }
 
@@ -264,7 +396,9 @@ impl<'a> Scope<'a> {
     }
 
     pub fn set(&mut self, key: &str, value: impl Into<Value>) -> Result<()> {
-        self.write(key, Verb::Set, Some(value.into()), None)
+        let mut v = value.into();
+        normalize_zero(&mut v);
+        self.write(key, Verb::Set, Some(v), None)
     }
 
     pub fn delete(&mut self, key: &str) -> Result<()> {
@@ -300,13 +434,31 @@ impl<'a> Scope<'a> {
         value: Option<Value>,
         delta: Option<Value>,
     ) -> Result<()> {
-        check_name(key)?;
-        if self.ctx.input().get(key).is_some() && self.parent.is_none() {
-            return Err(Error(format!("cannot write to readonly input key {key}")));
+        if key.is_empty() || key.contains('\u{1f}') {
+            return Err(Error("empty key or reserved path separator".into()));
         }
-        if !self.ctx.options.observers.is_empty() {
-            self.ctx
-                .emit(crate::EventKind::Write, json!({"key":key,"verb":verb}))
+        if (self.ctx.input().get(key).is_some() || self.ctx.options.read_only.contains_key(key))
+            && self.parent.is_none()
+        {
+            match self.ctx.options.protection {
+                crate::Protection::Error => {
+                    return Err(Error(format!("cannot write to readonly input key {key}")));
+                }
+                crate::Protection::Warn => self
+                    .ctx
+                    .emit(crate::EventKind::Warning, json!({"readonly":key})),
+                crate::Protection::Off => {}
+            }
+        }
+        let mode = self.ctx.options.capture.writes;
+        if mode != crate::Retention::Off && !self.ctx.options.observers.is_empty() {
+            self.ctx.emit(
+                crate::EventKind::Write,
+                json!({"key":key,"verb":verb,"observation":self.observed(key,value.as_ref(),mode)}),
+            )
+        }
+        if self.ctx.options.encoding == crate::Encoding::Full && verb == Verb::Append {
+            verb = Verb::Set
         }
         if let Some(b) = &mut self.pending.bundle {
             // A second change to one path or a copy from the parent needs the full
@@ -339,6 +491,7 @@ impl<'a> Scope<'a> {
                 path: key.into(),
                 verb,
                 read_keys: self.reads.clone(),
+                provenance: self.ctx.options.track_reads,
                 read_attempts: self.read_attempts.clone(),
                 derivation: None,
             });
@@ -361,6 +514,14 @@ pub(crate) fn descend<'v, 'p>(
     })
 }
 
+fn normalize_zero(v: &mut Value) {
+    match v {
+        Value::Number(n) if n.is_f64() && n.as_f64() == Some(0.) => *v = json!(0),
+        Value::Array(a) => a.iter_mut().for_each(normalize_zero),
+        Value::Object(a) => a.values_mut().for_each(normalize_zero),
+        _ => {}
+    }
+}
 pub(crate) fn merge_fields(target: &mut Value, patch: &Value) -> Result<()> {
     match patch {
         Value::Object(fields) => {

@@ -48,22 +48,41 @@ impl Predicate {
             Threshold::Literal(v) => (Some(v.clone()), false),
             Threshold::Field(k) => (s.get(k).cloned(), s.masked(k)),
         };
+        fn compare(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+            if let (Some(x), Some(y)) = (a.as_str(), b.as_str()) {
+                return Some(x.encode_utf16().cmp(y.encode_utf16()));
+            }
+            if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
+                return Some(x.cmp(&y));
+            }
+            if let (Some(x), Some(y)) = (a.as_u64(), b.as_u64()) {
+                return Some(x.cmp(&y));
+            }
+            a.as_f64()?.partial_cmp(&b.as_f64()?)
+        }
+        let equal = |a: &Value, b: &Value| {
+            a == b
+                || (a.is_number()
+                    && b.is_number()
+                    && compare(a, b) == Some(std::cmp::Ordering::Equal))
+        };
         let result = match (&actual, &threshold) {
             (Some(a), Some(b)) => match self.op {
-                Operator::Eq => a == b,
-                Operator::Ne => a != b,
-                Operator::In => b.as_array().is_some_and(|v| v.contains(a)),
-                Operator::NotIn => b.as_array().is_some_and(|v| !v.contains(a)),
-                _ => a
-                    .as_f64()
-                    .zip(b.as_f64())
-                    .is_some_and(|(x, y)| match self.op {
-                        Operator::Gt => x > y,
-                        Operator::Gte => x >= y,
-                        Operator::Lt => x < y,
-                        Operator::Lte => x <= y,
-                        _ => false,
-                    }),
+                Operator::Eq => equal(a, b),
+                Operator::Ne => !equal(a, b),
+                Operator::In => b
+                    .as_array()
+                    .is_some_and(|v| v.iter().any(|item| equal(a, item))),
+                Operator::NotIn => b
+                    .as_array()
+                    .is_some_and(|v| !v.iter().any(|item| equal(a, item))),
+                _ => compare(a, b).is_some_and(|order| match self.op {
+                    Operator::Gt => order.is_gt(),
+                    Operator::Gte => order.is_ge(),
+                    Operator::Lt => order.is_lt(),
+                    Operator::Lte => order.is_le(),
+                    _ => false,
+                }),
             },
             (None, Some(_)) => matches!(self.op, Operator::Ne | Operator::NotIn),
             _ => false,
@@ -72,7 +91,7 @@ impl Predicate {
             "[REDACTED]".into()
         } else {
             actual.map_or("undefined".into(), |mut v| {
-                crate::inspect::mask(&mut v, &s.ctx.hidden());
+                crate::inspect::mask_field(&self.key, &mut v, &s.ctx.hidden());
                 v.to_string()
             })
         };
@@ -193,6 +212,16 @@ impl Scope<'_> {
             });
             Value::Null
         };
+        if self.ctx.options.capture.evaluations {
+            self.ctx.emit(
+                crate::EventKind::Eval,
+                if hidden {
+                    json!({"key":destination,"redacted":true})
+                } else {
+                    derivation.clone()
+                },
+            )
+        }
         if hidden {
             return self.set_redacted(destination, value);
         }
@@ -272,4 +301,54 @@ pub fn decide_from_facts(rules: &[Rule], facts: &crate::State, fallback: &str) -
         evidence: json!({"rules":rows,"chosen":branch,"default":fallback}),
         branch,
     })
+}
+
+type Condition = Box<dyn Fn(&mut Scope<'_>) -> Result<bool> + Sync + Send>;
+/// Ordered host predicates evaluated with the current tracked scope.
+pub struct ConditionRule {
+    branch: String,
+    label: String,
+    test: Condition,
+}
+impl ConditionRule {
+    pub fn new(
+        branch: &str,
+        label: &str,
+        test: impl Fn(&mut Scope<'_>) -> Result<bool> + Sync + Send + 'static,
+    ) -> Self {
+        Self {
+            branch: branch.into(),
+            label: label.into(),
+            test: Box::new(test),
+        }
+    }
+}
+pub fn decide_by(
+    scope: &mut Scope<'_>,
+    rules: &[ConditionRule],
+    fallback: &str,
+    label: &str,
+) -> Result<String> {
+    let mut evidence = vec![];
+    let mut selected = fallback;
+    for (i, r) in rules.iter().enumerate() {
+        let answer = (r.test)(scope);
+        evidence.push(json!({"ruleIndex":i,"branch":r.branch,"label":r.label,"type":"function","matched":answer.as_ref().copied().unwrap_or(false),"failed":answer.is_err()}));
+        if let Err(error) = answer {
+            scope.ctx.emit(
+                crate::EventKind::Decision,
+                json!({"rules":evidence,"failed":true}),
+            );
+            return Err(error);
+        }
+        if answer? {
+            selected = &r.branch;
+            break;
+        }
+    }
+    scope.ctx.emit(
+        crate::EventKind::Decision,
+        json!({"rules":evidence,"chosen":selected,"default":fallback,"defaultLabel":label}),
+    );
+    Ok(selected.into())
 }

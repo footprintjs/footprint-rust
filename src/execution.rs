@@ -15,6 +15,23 @@ pub(crate) struct Frame {
     pub pc: usize,
     pub run: Run,
     pub address: String,
+    pub placement: Option<Placement>,
+    pub waits: VecDeque<BranchWait>,
+    pub placements: BTreeMap<String, String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct BranchWait {
+    pub name: String,
+    pub address: String,
+    pub question: Value,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Placement {
+    pub seed: State,
+    pub reads: Vec<String>,
+    pub attempts: Vec<String>,
+    pub pending: crate::scope::Pending,
+    pub shape: Value,
 }
 
 /// Private Rust continuation data plus a portable Foottrace record per frame.
@@ -22,18 +39,63 @@ pub(crate) struct Frame {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Checkpoint {
+    pub version: u32,
+    pub revision: String,
+    pub(crate) settings: Value,
+    pub(crate) integrity: String,
+    pub(crate) nonce: String,
     pub paused_stage_id: String,
     pub pause_data: Value,
     pub execution_count: usize,
     pub visit_counts: BTreeMap<String, usize>,
     #[serde(default)]
     pub(crate) marks: Vec<String>,
+    operations: std::collections::BTreeSet<String>,
     pub(crate) chart: Value,
     #[serde(default)]
     pub(crate) answers: Vec<Value>,
     pub(crate) frames: VecDeque<Frame>,
 }
 impl Checkpoint {
+    pub fn occurrence(&self) -> &str {
+        self.frames.back().map_or("", |f| f.address.as_str())
+    }
+    pub(crate) fn settings(o: &Options) -> Value {
+        json!({"input":o.input,"defaults":o.defaults,"initial":o.initial_state,"readonly":o.read_only,"protection":o.protection,"mask":o.redacted_keys,"track":o.track_reads,"recording":o.recording,"encoding":o.encoding,"capture":o.capture,"policy":o.failure_policy,"qualified":o.qualify_branches,"countEdges":o.count_back_edges,"maxDepth":o.max_depth.to_string(),"maxStages":o.max_stages.to_string(),"iterations":o.max_iterations.to_string()})
+    }
+    // Accidental corruption check only. Checkpoints must be kept in trusted storage.
+    fn checksum(&self) -> Result<u64> {
+        let mut v = serde_json::to_value(self).map_err(|e| Error(e.to_string()))?;
+        v["integrity"] = json!(0);
+        let bytes = serde_json::to_vec(&v).map_err(|e| Error(e.to_string()))?;
+        Ok(bytes.into_iter().fold(0xcbf29ce484222325u64, |x, b| {
+            (x ^ u64::from(b)).wrapping_mul(1099511628211)
+        }))
+    }
+    pub fn verify(&self) -> Result<()> {
+        if self.version != 1
+            || self.revision.is_empty()
+            || self.integrity != self.checksum()?.to_string()
+            || self.frames.is_empty()
+            || self.execution_count == 0
+            || self.occurrence().split('#').next() != Some(&self.paused_stage_id)
+        {
+            return Err(Error(
+                "invalid checkpoint identity, version or contents".into(),
+            ));
+        }
+        for f in &self.frames {
+            if f.address
+                .rsplit_once('#')
+                .and_then(|(_, i)| i.parse::<usize>().ok())
+                .is_none_or(|i| i >= self.execution_count)
+            {
+                return Err(Error("invalid checkpoint occurrence".into()));
+            }
+            f.run.record.replay()?;
+        }
+        Ok(())
+    }
     pub fn state(&self) -> Option<&State> {
         self.frames.front().map(|f| &f.run.state)
     }
@@ -47,11 +109,15 @@ impl Checkpoint {
         serde_json::to_vec(self).map_err(|e| Error(e.to_string()))
     }
     pub fn load(bytes: &[u8]) -> Result<Self> {
-        serde_json::from_slice(bytes).map_err(|e| Error(e.to_string()))
+        let p: Self = serde_json::from_slice(bytes).map_err(|e| Error(e.to_string()))?;
+        p.verify()?;
+        Ok(p)
     }
 }
 
 #[derive(Debug, Clone)]
+// Keep by-value checkpoints in the native start/resume API.
+#[allow(clippy::large_enum_variant)]
 pub enum Outcome {
     Complete(Run),
     Paused(Checkpoint),
@@ -95,6 +161,15 @@ impl<'a> Executor<'a> {
         self.drive(None)
     }
     pub fn resume(&mut self, checkpoint: Checkpoint, answer: Value) -> Result<Outcome> {
+        checkpoint.verify()?;
+        if self.failure.is_some()
+            || self.last.is_some()
+                && self
+                    .checkpoint()
+                    .is_none_or(|p| p.integrity != checkpoint.integrity)
+        {
+            return Err(Error("stale checkpoint".into()));
+        }
         self.drive(Some((checkpoint, answer)))
     }
     pub fn checkpoint(&self) -> Option<&Checkpoint> {
@@ -130,7 +205,7 @@ impl<'a> Executor<'a> {
     }
 }
 
-pub struct Detached(thread::JoinHandle<Result<Run>>);
+pub struct Detached(pub(crate) thread::JoinHandle<Result<Run>>);
 impl Detached {
     pub fn finished(&self) -> bool {
         self.0.is_finished()
@@ -152,12 +227,14 @@ pub(crate) struct Machine {
     pub answer: Option<Value>,
     pub answers: Vec<Value>,
     pub current: String,
+    // The coordinator assigns occurrence IDs before dispatching any workers.
+    control: Option<(String, &'static str, usize)>,
 }
 impl Machine {
     pub fn new(root: Context) -> Self {
         Self {
+            count: root.counter.clone(),
             root,
-            count: Arc::default(),
             reserved: None,
             visits: BTreeMap::new(),
             paused: None,
@@ -165,6 +242,7 @@ impl Machine {
             answer: None,
             answers: Vec::new(),
             current: "root".into(),
+            control: None,
         }
     }
     pub fn next(&mut self, prefix: &str, name: &str) -> Result<Context> {
@@ -183,14 +261,50 @@ impl Machine {
         }
         let n = self.visits.entry(key.clone()).or_default();
         *n += 1;
-        if *n > o.max_iterations {
+        if !o.count_back_edges && *n > o.max_iterations {
             return Err(Error(format!("iteration limit reached at {key}")));
         }
         self.current = format!("{key}#{index}");
-        Ok(self.root.at(&self.current))
+        let occurrence = self.root.at(&self.current);
+        if let Some((source, relation, remaining)) = &mut self.control {
+            occurrence.emit(
+                crate::EventKind::Control,
+                json!({"source": source, "relation": relation}),
+            );
+            *remaining -= 1;
+            if *remaining == 0 {
+                self.control = None;
+            }
+        }
+        Ok(occurrence)
+    }
+    pub fn controls(&mut self, relation: &'static str, count: usize) {
+        if count > 0 && !self.root.options.observers.is_empty() {
+            self.control = Some((self.current.clone(), relation, count));
+        }
+    }
+    pub fn back_edge(&mut self, prefix: &str, target: &str) -> Result<()> {
+        self.controls("loop", 1);
+        if self.root.options.count_back_edges {
+            let key = format!("loop:{prefix}{target}");
+            let n = self.visits.entry(key).or_default();
+            *n += 1;
+            if *n > self.root.options.max_iterations {
+                return Err(Error::new(
+                    crate::FailureKind::Limit,
+                    format!("iteration limit reached at {target}"),
+                ));
+            }
+        }
+        Ok(())
     }
     pub fn pause(&mut self, id: String, data: Value) {
         self.paused = Some(Checkpoint {
+            version: 1,
+            integrity: String::new(),
+            nonce: crate::sinks::identity(),
+            revision: self.root.options.revision.clone(),
+            settings: Checkpoint::settings(&self.root.options),
             paused_stage_id: id,
             pause_data: data,
             execution_count: self.count.load(Ordering::Relaxed),
@@ -198,6 +312,12 @@ impl Machine {
             chart: Value::Null,
             answers: std::mem::take(&mut self.answers),
             marks: self.root.hidden(),
+            operations: self
+                .root
+                .operations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             frames: VecDeque::new(),
         })
     }
@@ -205,8 +325,15 @@ impl Machine {
         if let Some(p) = &mut self.paused {
             p.frames.push_front(Frame {
                 pc,
+                placements: run
+                    .children
+                    .iter()
+                    .filter_map(|(k, v)| v.placement.clone().map(|id| (k.clone(), id)))
+                    .collect(),
                 run: std::mem::take(run),
                 address,
+                placement: None,
+                waits: Default::default(),
             });
         }
     }
@@ -276,6 +403,8 @@ pub(crate) fn drive_with(
     let mut run = Run::default();
     let mut current = "root".to_owned();
     let mut log = None;
+    let mut lifecycle = None;
+    let started = std::time::Instant::now();
     let result = (|| {
         if let Some(chart) = chart {
             chart.validate()?
@@ -286,7 +415,9 @@ pub(crate) fn drive_with(
         if let Some(check) = &options.validate_input {
             check(&options.input)?
         }
-        run.state = options.initial_state.clone();
+        run.state = options.defaults.clone();
+        run.state.extend(options.initial_state.clone());
+        run.state.extend(options.read_only.clone());
         let mut base = Value::Object(run.state.clone());
         crate::inspect::mask(&mut base, &options.redacted_keys);
         run.record.initial_state = base.as_object_mut().map(std::mem::take).unwrap_or_default();
@@ -294,11 +425,32 @@ pub(crate) fn drive_with(
             return Err(Error("a sink requires recording".into()));
         }
         let mut machine = Machine::new(Context::root(options, chart.and_then(|f| f.budget))?);
+        if !machine.root.options.observers.is_empty() {
+            let o = &machine.root.options;
+            machine.root.emit(crate::EventKind::RunStart,json!({"runId":machine.root.run_id(),"resume":resume.is_some(),"trace":machine.root.correlation(),"recording":o.recording,"attribution":o.track_reads,"capture":o.capture}));
+            if let Some(f) = chart {
+                machine
+                    .root
+                    .emit(crate::EventKind::Structure, json!({"nodes":f.nodes()}))
+            }
+            lifecycle = Some(machine.root.clone());
+        }
         if let Some((p, answer)) = resume {
+            p.verify()?;
+            if p.settings != Checkpoint::settings(&machine.root.options)
+                || p.revision != machine.root.options.revision
+            {
+                return Err(Error("checkpoint settings or revision mismatch".into()));
+            }
             if chart.is_none_or(|c| p.chart != c.checkpoint_shape()) || p.frames.is_empty() {
                 return Err(Error("checkpoint chart mismatch".into()));
             }
             machine.count.store(p.execution_count, Ordering::Relaxed);
+            *machine
+                .root
+                .operations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = p.operations;
             for key in p.marks {
                 machine.root.hide(&key)
             }
@@ -333,6 +485,8 @@ pub(crate) fn drive_with(
             paused.chart = chart
                 .ok_or_else(|| Error("this chart cannot pause".into()))?
                 .checkpoint_shape();
+            paused.integrity = paused.checksum()?.to_string();
+            paused.verify()?;
             return Ok(Outcome::Paused(paused));
         }
         if machine.answer.is_some() || !machine.frames.is_empty() {
@@ -364,6 +518,9 @@ pub(crate) fn drive_with(
     } else {
         result
     };
+    if let Some(ctx) = lifecycle {
+        ctx.emit(crate::EventKind::RunEnd,json!({"runId":ctx.run_id(),"outcome":match &result{Ok(Outcome::Complete(_))=>"ok",Ok(Outcome::Paused(_))=>"paused",Err(_)=>"failed"},"durationMicros":started.elapsed().as_micros()as u64}))
+    }
     result.map_err(|error| {
         Box::new(Failure {
             error,
@@ -374,7 +531,14 @@ pub(crate) fn drive_with(
 }
 
 impl Run {
-    pub(crate) fn commit(&mut self, ctx: &Context, pending: crate::scope::Pending) -> Result<()> {
+    pub(crate) fn commit(
+        &mut self,
+        ctx: &Context,
+        mut pending: crate::scope::Pending,
+    ) -> Result<()> {
+        for (id, r) in pending.children.drain(..) {
+            self.keep_child(&id, r)
+        }
         if let Some(bundle) = pending.apply(&mut self.state) {
             if !ctx.options.observers.is_empty() {
                 ctx.emit(
@@ -395,6 +559,9 @@ impl Run {
     }
     pub(crate) fn phase(&mut self, ctx: &Context, phase: crate::Phase) -> Result<()> {
         if ctx.options.recording {
+            if !ctx.options.observers.is_empty() {
+                ctx.emit(crate::EventKind::Commit, json!({"phase":phase,"writes":[]}))
+            }
             self.save_bundle(
                 ctx,
                 crate::Bundle {

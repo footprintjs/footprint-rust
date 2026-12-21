@@ -26,7 +26,7 @@ pub enum Step {
     Mount {
         id: String,
         input: Fields,
-        subflow: Vec<Action>,
+        subflow: Vec<Step>,
         output: Fields,
     },
 }
@@ -150,9 +150,7 @@ pub fn build(steps: Vec<Step>) -> Flow {
                 subflow,
                 output,
             } => {
-                let child = subflow
-                    .into_iter()
-                    .fold(Flow::new(), |f, a| f.then(a.stage()));
+                let child = build(subflow);
                 flow.subflow(id, child, &pairs(&input), &pairs(&output))
             }
         })

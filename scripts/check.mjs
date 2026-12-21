@@ -1,0 +1,47 @@
+// Local verification for the pinned sibling repositories. No publishing or network calls.
+import { execFileSync } from 'node:child_process';
+
+import assert from 'node:assert/strict';
+import { checkPin, root, runner } from './reference.mjs';
+function run(bin, args, cwd = root) {
+  const out = execFileSync(bin, args, {
+    cwd,
+    stdio: ['ignore', 'pipe', 'inherit'],
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  process.stdout.write(out);
+  return out;
+}
+checkPin();
+run('cargo', ['fmt', '--all', '--check']);
+run('cargo', ['clippy', '--locked', '--offline', '--all-targets', '--', '-D', 'warnings']);
+for (const extra of [[], ['--release']]) {
+  const result = run('cargo', ['test', '--offline', '--locked', ...extra]);
+  const counts = [
+    ...result.matchAll(
+      /test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out/g
+    ),
+  ];
+  assert.ok(counts.length);
+  assert.ok(counts.every(([, , ...rest]) => rest.every((x) => Number(x) === 0)));
+  const total = counts.reduce((n, m) => n + Number(m[1]), 0);
+  assert.ok(total >= 110, 'Rust test inventory shrank');
+  console.log('PASS', total, 'Rust checks', extra.length ? 'release' : 'debug');
+}
+const upstream = run(process.execPath, ['--test', '--test-reporter=tap', '*.test.mjs'], runner);
+assert.match(upstream, /# pass 13\b/);
+assert.match(upstream, /# skipped 0\b/);
+for (const [name, pattern] of [
+  ['verify', /9\/9 Rust/],
+  ['parity', /23\/23 live/],
+  ['scenarios', /11 scenarios, 1 documented/],
+  ['profiles', /PASS 72 capture/],
+  ['boundaries', /Observed four/],
+  ['generated', /PASS generated/],
+]) {
+  const result = run(process.execPath, ['scripts/' + name + '.mjs']);
+  assert.match(result, pattern);
+  assert.equal((result.match(/^UNAVAILABLE /gm) ?? []).length, name === 'boundaries' ? 4 : 0);
+}
+console.log('PASS pinned local verification. Known JS defects are reported separately.');

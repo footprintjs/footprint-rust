@@ -119,6 +119,10 @@ impl<'a, I: 'a, O: 'a> Chart<'a, I, O> {
         })
     }
     /// Poll an async stage with the executor's cancellation and deadline checks.
+    /// ```compile_fail
+    /// use footprint_rs::Chart;
+    /// let _ = Chart::<u32>::new().then_async("stage", async |wrong: String| Ok(wrong));
+    /// ```
     pub fn then_async<T: Serialize + 'a>(
         self,
         id: &str,
@@ -186,6 +190,10 @@ impl<'a, I: 'a, O: 'a> Chart<'a, I, O> {
     }
 
     /// Retryable work borrows its input so each attempt sees the same value.
+    /// ```compile_fail
+    /// use footprint_rs::{Chart,Retry};
+    /// let _ = Chart::<String>::new().retry("stage", Retry::new(2), |owned: String, _| Ok(owned));
+    /// ```
     pub fn retry<T: Serialize + 'a>(
         self,
         id: &str,
@@ -226,10 +234,78 @@ impl<'a, I: 'a, O: 'a> Chart<'a, I, O> {
                 EventKind::Skipped,
                 json!({"stage":skipped,"paths":[skipped]}),
             );
+            s.machine.controls("decision", 1);
             let ctx = s.next(selected)?;
             let output = if take { yes.1(value)? } else { no.1(value)? };
             s.save(selected, ctx, &output)?;
             Ok(output)
+        })
+    }
+    /// Project a selection into a homogeneous vector, preserving declaration order.
+    /// ```compile_fail
+    /// use footprint_rs::Chart;
+    /// let _=Chart::<u32>::new().select_many("s",3,|_,_|true,|v:&String,_|Ok(v.len()));
+    /// ```
+    pub fn select_many<T: Serialize + Send + 'a>(
+        self,
+        id: &str,
+        count: usize,
+        select: impl Fn(&O, usize) -> bool + Send + Sync + 'a,
+        work: impl Fn(&O, usize) -> Result<T> + Send + Sync + 'a,
+    ) -> Chart<'a, I, Vec<T>>
+    where
+        O: Sync,
+    {
+        let name = id.to_owned();
+        let mut node = Node::new(id, "selector");
+        node.details = Some(json!({"branches":count}));
+        self.append(node, move |s, value| {
+            let ctx = s.next(&name)?;
+            let jobs = (0..count)
+                .filter(|&i| select(&value, i))
+                .collect::<Vec<_>>();
+            ctx.emit(EventKind::Branches, json!(jobs));
+            let mut completed =
+                crate::parallel::parallel(ctx.options.max_concurrency, jobs, |i| {
+                    ctx.check()?;
+                    let output = work(&value, i)?;
+                    ctx.check()?;
+                    Ok((i, output))
+                })?
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?;
+            completed.sort_by_key(|(i, _)| *i);
+            let output = completed.into_iter().map(|(_, v)| v).collect::<Vec<_>>();
+            s.save(&name, ctx, &output)?;
+            Ok(output)
+        })
+    }
+    /// Typed streaming preserves application output and delivers tokens in order.
+    /// ```compile_fail
+    /// use footprint_rs::Chart;
+    /// let _=Chart::<usize>::new().streaming("text",|v,emit|{emit(v)?;Ok(v)});
+    /// ```
+    pub fn streaming<T: Serialize + 'a>(
+        self,
+        id: &str,
+        work: impl Fn(O, &mut dyn FnMut(serde_json::Value) -> Result<()>) -> Result<T>
+        + Send
+        + Sync
+        + 'a,
+    ) -> Chart<'a, I, T> {
+        let name = id.to_owned();
+        self.append(Node::new(id, "streaming"), move |s, value| {
+            let ctx = s.next(&name)?;
+            ctx.stream(crate::Stream::Start);
+            let out = work(value, &mut |v| {
+                ctx.check()?;
+                ctx.stream(crate::Stream::Token(v));
+                Ok(())
+            });
+            ctx.stream(crate::Stream::End);
+            let out = out?;
+            s.save(&name, ctx, &out)?;
+            Ok(out)
         })
     }
     /// Both arms borrow one input. Results are returned in declaration
@@ -251,21 +327,29 @@ impl<'a, I: 'a, O: 'a> Chart<'a, I, O> {
             let state = &s.run.state;
             let source = s.source.as_deref();
             let finished = AtomicBool::new(false);
-            let (x, y, first) = thread::scope(|scope| -> Result<_> {
-                let worker = thread::Builder::new()
-                    .spawn_scoped(scope, || {
-                        let result = prepare_branch(state, source, &a, &ca, || left.1(&value));
-                        finished.store(true, Ordering::Release);
-                        result
-                    })
-                    .map_err(|e| Error(e.to_string()))?;
-                let y = prepare_branch(state, source, &b, &cb, || right.1(&value));
-                let first = finished.load(Ordering::Acquire);
-                let x = worker
-                    .join()
-                    .map_err(|_| Error("fork worker panicked".into()))?;
-                Ok((x?, y?, first))
-            })?;
+            let (x, y, first) = if ca.options.max_concurrency == 1 {
+                (
+                    prepare_branch(state, source, &a, &ca, || left.1(&value))?,
+                    prepare_branch(state, source, &b, &cb, || right.1(&value))?,
+                    true,
+                )
+            } else {
+                thread::scope(|scope| -> Result<_> {
+                    let worker = thread::Builder::new()
+                        .spawn_scoped(scope, || {
+                            let result = prepare_branch(state, source, &a, &ca, || left.1(&value));
+                            finished.store(true, Ordering::Release);
+                            result
+                        })
+                        .map_err(|e| Error(e.to_string()))?;
+                    let y = prepare_branch(state, source, &b, &cb, || right.1(&value));
+                    let first = finished.load(Ordering::Acquire);
+                    let x = worker
+                        .join()
+                        .map_err(|_| Error("fork worker panicked".into()))?;
+                    Ok((x?, y?, first))
+                })?
+            };
             s.machine.root.check()?;
             if first {
                 s.run.commit_branch(&a, &ca, x.1)?;
@@ -302,6 +386,7 @@ impl<'a, I: 'a, O: 'a> Chart<'a, I, O> {
                 if stop {
                     return Ok(value);
                 }
+                s.machine.back_edge(&s.prefix, &name)?;
             }
         })
     }
@@ -323,6 +408,11 @@ impl<'a, I: 'a, O: 'a> Chart<'a, I, O> {
         }
         let mut output = None;
         let outcome = drive_with(None, options, None, |run, machine| {
+            if !machine.root.options.observers.is_empty() {
+                machine
+                    .root
+                    .emit(EventKind::Structure, json!({"nodes":self.nodes}))
+            }
             let mut s = Session {
                 run,
                 machine,
@@ -409,4 +499,38 @@ fn prepare_branch<T: Serialize>(
     track(&mut scope, source);
     scope.set("value", crate::typed::encode(&output)?)?;
     Ok((output, scope.finish()))
+}
+
+impl<'a, I: 'a, O: Send + 'a> Chart<'a, I, Vec<O>> {
+    /// Process the owned input once. The result vector follows input order.
+    /// ```compile_fail
+    /// use footprint_rs::Chart;
+    /// let _=Chart::<usize>::new().map_items("bad",|i,x|Ok(i+x));
+    /// ```
+    pub fn map_items<T: Send + Serialize + 'a>(
+        self,
+        id: &str,
+        work: impl Fn(usize, O) -> Result<T> + Send + Sync + 'a,
+    ) -> Chart<'a, I, Vec<T>> {
+        let name = id.to_owned();
+        self.append(Node::new(id, "parallelForEach"), move |s, values| {
+            let ctx = s.next(&name)?;
+            let mut out = crate::parallel::parallel(
+                ctx.options.max_concurrency,
+                values.into_iter().enumerate().collect(),
+                |(i, v)| {
+                    ctx.check()?;
+                    let t = work(i, v)?;
+                    ctx.check()?;
+                    Ok((i, t))
+                },
+            )?
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+            out.sort_by_key(|(i, _)| *i);
+            let output = out.into_iter().map(|(_, x)| x).collect::<Vec<_>>();
+            s.save(&name, ctx, &output)?;
+            Ok(output)
+        })
+    }
 }

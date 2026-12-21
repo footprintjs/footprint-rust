@@ -1,3 +1,6 @@
+#[path = "registry.rs"]
+mod registry;
+pub use registry::{BudgetAssumptions, Registry};
 #[path = "metadata.rs"]
 mod metadata;
 use crate::execution::{Machine, check_unique};
@@ -11,16 +14,20 @@ use std::{collections::HashSet, time::Duration};
 
 type Handler<T> = Box<dyn Fn(&mut Scope<'_>) -> Result<T> + Send + Sync>;
 type Resume = Box<dyn Fn(&mut Scope<'_>, &Value) -> Result<()> + Send + Sync>;
-type Mapping = Vec<(String, String)>;
+use crate::Mapping;
 pub(crate) type Factory = Box<dyn Fn(&Value, usize) -> Result<Flow> + Send + Sync>;
 
 /// One invocation owns one attempt series. Retries start from the same committed state.
 pub struct Stage {
     pub(crate) id: String,
     body: Handler<()>,
+    name: Option<String>,
+    description: Option<String>,
+    outside: Option<Value>,
     retry: Retry,
     configured_retry: bool,
     tags: Vec<String>,
+    converge: Option<String>,
     declared: Vec<String>,
     loop_target: Option<String>,
     stream: Option<String>,
@@ -35,14 +42,35 @@ impl Stage {
         Self {
             id: id.into(),
             body: Box::new(body),
+            name: None,
+            description: None,
+            outside: None,
             retry: Retry::new(1),
             configured_retry: false,
             tags: vec![],
+            converge: None,
             declared: vec![],
             loop_target: None,
             stream: None,
             effect: None,
         }
+    }
+    /// Diagram-only target. Execution still follows the authored successor.
+    pub fn converge_at(mut self, target: &str) -> Self {
+        self.converge = Some(target.into());
+        self
+    }
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+    pub fn describe(mut self, text: impl Into<String>) -> Self {
+        self.description = Some(text.into());
+        self
+    }
+    pub fn outside_inputs(mut self, inputs: Value) -> Self {
+        self.outside = Some(inputs);
+        self
     }
     /// Name possible writes for later analysis of unselected branches.
     pub fn writes(mut self, fields: &[&str]) -> Self {
@@ -58,7 +86,14 @@ impl Stage {
             .iter()
             .map(|key| {
                 if parallel {
-                    format!("runs.{}.{key}", self.id)
+                    let prefix = if ctx.options.qualify_branches {
+                        ctx.id
+                            .rsplit_once('/')
+                            .map_or("", |(path, _)| &ctx.id[..=path.len()])
+                    } else {
+                        ""
+                    };
+                    format!("runs.{prefix}{}.{key}", self.id)
                 } else {
                     key.clone()
                 }
@@ -103,12 +138,30 @@ impl Stage {
                 "stage"
             },
         );
+        if self.name.is_some()
+            || self.description.is_some()
+            || self.outside.is_some()
+            || !self.declared.is_empty()
+        {
+            node.details = Some(
+                json!({"name":self.name,"description":self.description,"outsideInputs":self.outside,"writes":self.declared}),
+            )
+        }
+        if let Some(target) = &self.converge {
+            node.details.get_or_insert_with(|| json!({}))["convergeAt"] = json!(target)
+        }
         node.tags = self.tags.clone();
         node.loop_target = self.loop_target.clone();
         node.stream_id = self.stream.clone();
         node
     }
     fn validate(&self) -> Result<()> {
+        if self.name.as_ref().is_some_and(|s| s.trim().is_empty())
+            || self.stream.as_ref().is_some_and(|s| s.trim().is_empty())
+            || self.outside.as_ref().is_some_and(|v| !v.is_object())
+        {
+            return Err(Error("invalid stage metadata".into()));
+        }
         if self.retry.attempts == 0 {
             return Err(Error("attempts must be positive".into()));
         }
@@ -126,6 +179,28 @@ impl Stage {
         mut ctx: Context,
         answers: &[Value],
     ) -> (Result<()>, Pending) {
+        let start = (!ctx.options.observers.is_empty()).then(std::time::Instant::now);
+        if start.is_some() {
+            let declared = if parent.is_some() {
+                let name = if ctx.options.qualify_branches {
+                    ctx.id.split('#').next().unwrap_or(&self.id)
+                } else {
+                    &self.id
+                };
+                json!(
+                    self.declared
+                        .iter()
+                        .map(|key| format!("runs.{name}.{key}"))
+                        .collect::<Vec<_>>()
+                )
+            } else {
+                json!(self.declared)
+            };
+            ctx.emit(
+                crate::EventKind::StageStart,
+                json!({"stage":self.id,"declared":declared}),
+            );
+        }
         ctx.stream_id = self.stream.clone();
         if let Some((system, key)) = &self.effect {
             ctx.attempt.idempotency_key = Some(key.clone());
@@ -148,10 +223,13 @@ impl Stage {
                 pending = Pending::default();
                 return Err(e);
             }
-            if unused {
+            if unused && result.is_ok() {
                 return Err(Error("stage did not consume its resume answer".into()));
             }
             if pending.question.is_some() {
+                attempt
+                    .paused_attempt
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             } else {
                 result
@@ -161,7 +239,27 @@ impl Stage {
             ctx.stream(Stream::End)
         }
         if let Some(bundle) = &mut pending.bundle {
+            if let Some(outside) = &self.outside {
+                let mut merged = outside.clone();
+                if let Some(active) = bundle.outside_inputs.take() {
+                    crate::mapping::mapped_value(&mut merged, active)
+                }
+                bundle.outside_inputs = Some(merged)
+            }
             bundle.tags = self.tags.clone()
+        }
+        if let Some(start) = start {
+            let status = if pending.question.is_some() {
+                "paused"
+            } else if result.is_ok() {
+                "ok"
+            } else {
+                "failed"
+            };
+            ctx.emit(
+                crate::EventKind::StageEnd,
+                json!({"status":status,"durationMicros":start.elapsed().as_micros()as u64}),
+            );
         }
         (result, pending)
     }
@@ -169,15 +267,21 @@ impl Stage {
 
 enum Child {
     Ready(Flow),
+    Dynamic(Handler<Flow>),
     Lazy(Box<dyn Fn() -> Result<Flow> + Send + Sync>),
 }
 enum Step {
-    Stage(Stage),
+    Stage(Box<Stage>),
     Decide(String, Handler<String>, Vec<Stage>, Option<String>),
-    Select(String, Handler<Vec<String>>, Vec<Stage>, FailurePolicy),
-    Fork(Vec<Stage>, FailurePolicy),
+    Select(
+        String,
+        Handler<Vec<String>>,
+        Vec<Stage>,
+        Option<FailurePolicy>,
+    ),
+    Fork(Vec<Stage>, Option<FailurePolicy>),
     Loop(String, String, Handler<bool>),
-    Mount(String, Child, Mapping, Mapping),
+    Mount(String, Child, Box<Mapping>),
     Each(String, String, String, usize, Factory, FailurePolicy),
     Pause(String, Handler<Option<Value>>, Resume),
 }
@@ -212,8 +316,16 @@ impl Step {
                 n.kind = "loop".into();
                 n.loop_target = Some(target.clone());
             }
-            Self::Mount(_, c, ..) => {
+            Self::Mount(_, c, map) => {
+                n.details = Some(map.describe());
                 n.kind = "subflow".into();
+                if let Some(info) = &mut n.details {
+                    info["resolution"] = json!(match c {
+                        Child::Ready(_) => "eager",
+                        Child::Lazy(_) => "lazy",
+                        Child::Dynamic(_) => "dynamic",
+                    })
+                }
                 if let Child::Ready(f) = c {
                     n.children = f.nodes()
                 }
@@ -228,9 +340,11 @@ impl Step {
     }
 }
 
+type ItemProjection = Box<dyn Fn(usize, &State) -> Result<Value> + Send + Sync>;
 #[derive(Default)]
 #[must_use]
 pub struct Flow {
+    projections: std::collections::BTreeMap<String, ItemProjection>,
     steps: Vec<Step>,
     pub(crate) schema: Option<crate::Contract>,
     pub(crate) budget: Option<Duration>,
@@ -247,7 +361,7 @@ impl Flow {
         self.then(Stage::new(id, body))
     }
     pub fn then(mut self, stage: Stage) -> Self {
-        self.steps.push(Step::Stage(stage));
+        self.steps.push(Step::Stage(Box::new(stage)));
         self
     }
     pub fn streaming(
@@ -304,7 +418,10 @@ impl Flow {
         choose: impl Fn(&mut Scope<'_>) -> Result<Vec<String>> + Send + Sync + 'static,
         branches: Vec<Stage>,
     ) -> Self {
-        self.select_with(id, choose, branches, FailurePolicy::FailFast)
+        let mut f = self;
+        f.steps
+            .push(Step::Select(id.into(), Box::new(choose), branches, None));
+        f
     }
     pub fn select_with(
         mut self,
@@ -313,18 +430,24 @@ impl Flow {
         branches: Vec<Stage>,
         policy: FailurePolicy,
     ) -> Self {
-        self.steps
-            .push(Step::Select(id.into(), Box::new(choose), branches, policy));
+        self.steps.push(Step::Select(
+            id.into(),
+            Box::new(choose),
+            branches,
+            Some(policy),
+        ));
         self
     }
     pub fn select_rules(self, id: &str, rules: Vec<Rule>, branches: Vec<Stage>) -> Self {
         self.select(id, move |s| crate::select(s, &rules), branches)
     }
     pub fn fork(self, stages: Vec<Stage>) -> Self {
-        self.fork_with(stages, FailurePolicy::FailFast)
+        let mut f = self;
+        f.steps.push(Step::Fork(stages, None));
+        f
     }
     pub fn fork_with(mut self, stages: Vec<Stage>, policy: FailurePolicy) -> Self {
-        self.steps.push(Step::Fork(stages, policy));
+        self.steps.push(Step::Fork(stages, Some(policy)));
         self
     }
     pub fn repeat_until(
@@ -344,7 +467,7 @@ impl Flow {
         input: &[(&str, &str)],
         output: &[(&str, &str)],
     ) -> Self {
-        self.mount(id.into(), Child::Ready(child), input, output)
+        self.subflow_with(id, child, Mapping::fields(input, output))
     }
     pub fn lazy_subflow(
         self,
@@ -353,20 +476,51 @@ impl Flow {
         input: &[(&str, &str)],
         output: &[(&str, &str)],
     ) -> Self {
-        self.mount(id.into(), Child::Lazy(Box::new(resolve)), input, output)
+        self.lazy_subflow_with(id, resolve, Mapping::fields(input, output))
     }
-    fn mount(
+    pub fn subflow_with(mut self, id: impl Into<String>, child: Flow, mapping: Mapping) -> Self {
+        self.steps.push(Step::Mount(
+            id.into(),
+            Child::Ready(child),
+            Box::new(mapping),
+        ));
+        self
+    }
+    /// Resolve a native graph from this invocation's parent state. Resolve
+    /// again on restore and check its shape before resuming child work.
+    pub fn dynamic_subflow(
         mut self,
-        id: String,
-        child: Child,
-        input: &[(&str, &str)],
-        output: &[(&str, &str)],
+        id: &str,
+        resolve: impl Fn(&mut Scope<'_>) -> Result<Flow> + Send + Sync + 'static,
+        mapping: Mapping,
     ) -> Self {
-        fn own(fields: &[(&str, &str)]) -> Mapping {
-            fields.iter().map(|&(a, b)| (a.into(), b.into())).collect()
-        }
-        self.steps
-            .push(Step::Mount(id, child, own(input), own(output)));
+        self.steps.push(Step::Mount(
+            id.into(),
+            Child::Dynamic(Box::new(resolve)),
+            Box::new(mapping),
+        ));
+        self
+    }
+    pub fn lazy_subflow_with(
+        mut self,
+        id: &str,
+        resolve: impl Fn() -> Result<Flow> + Send + Sync + 'static,
+        mapping: Mapping,
+    ) -> Self {
+        self.steps.push(Step::Mount(
+            id.into(),
+            Child::Lazy(Box::new(resolve)),
+            Box::new(mapping),
+        ));
+        self
+    }
+    /// Project only successful per-item results, keeping null slots for failures.
+    pub fn item_output(
+        mut self,
+        id: &str,
+        project: impl Fn(usize, &State) -> Result<Value> + Send + Sync + 'static,
+    ) -> Self {
+        self.projections.insert(id.into(), Box::new(project));
         self
     }
     pub fn parallel_for_each(
@@ -409,8 +563,11 @@ impl Flow {
         self.steps.iter().map(Step::describe).collect()
     }
 
+    pub fn graph(&self) -> Value {
+        self.checkpoint_shape()
+    }
     pub(crate) fn checkpoint_shape(&self) -> Value {
-        json!({"nodes":self.nodes(),"schema":self.schema,"budget":self.budget})
+        json!({"nodes":self.nodes(),"schema":self.schema,"budget":self.budget,"spec":self.to_spec(),"projections":self.projections.keys().collect::<Vec<_>>()})
     }
     pub fn validate(&self) -> Result<()> {
         if let Some(schema) = &self.schema {
@@ -430,6 +587,14 @@ impl Flow {
                 )));
             }
         }
+        if self.projections.keys().any(|name| {
+            !self
+                .steps
+                .iter()
+                .any(|step| matches!(step,Step::Each(id,..) if id==name))
+        }) {
+            return Err(Error("no fanout for item projection".into()));
+        }
         let mut names = HashSet::new();
         for (pos, step) in self.steps.iter().enumerate() {
             if let Some(id) = step.id() {
@@ -437,6 +602,9 @@ impl Flow {
             }
             match step {
                 Step::Stage(s) => {
+                    if s.converge.is_some() {
+                        return Err(Error("converge_at requires a branch".into()));
+                    }
                     if s.loop_target.is_some() {
                         return Err(Error("loop_to requires a decider branch".into()));
                     }
@@ -450,6 +618,11 @@ impl Flow {
                     }
                     for stage in branches {
                         stage.validate()?;
+                        if let Some(target) = &stage.converge
+                            && !self.steps[pos + 1..].iter().any(|s| s.id() == Some(target))
+                        {
+                            return Err(Error("missing diagram target".into()));
+                        }
                         if let Some(target) = &stage.loop_target
                             && (!matches!(step, Step::Decide(..))
                                 || !self.steps[..=pos].iter().any(|s| s.id() == Some(target)))
@@ -469,7 +642,12 @@ impl Flow {
                 {
                     return Err(Error(format!("invalid loop target {target}")));
                 }
-                Step::Mount(_, Child::Ready(child), ..) => child.validate()?,
+                Step::Mount(_, c, map) => {
+                    map.validate()?;
+                    if let Child::Ready(child) = c {
+                        child.validate()?
+                    }
+                }
                 Step::Each(_, _, _, 0, ..) => {
                     return Err(Error("maxBranches must be positive".into()));
                 }
@@ -507,15 +685,31 @@ impl Flow {
         }
         let mut pc = 0;
         let mut resume = None;
+        let mut placement = None;
+        let mut waits = std::collections::VecDeque::new();
         if let Some(frame) = m.frames.pop_front() {
             pc = frame.pc;
             if !matches!(
                 self.steps.get(pc),
-                Some(Step::Mount(..) | Step::Pause(..) | Step::Stage(..))
+                Some(
+                    Step::Mount(..)
+                        | Step::Pause(..)
+                        | Step::Stage(..)
+                        | Step::Decide(..)
+                        | Step::Fork(..)
+                        | Step::Select(..)
+                )
             ) {
                 return Err(Error("invalid checkpoint position".into()));
             }
             *run = frame.run;
+            for (k, id) in frame.placements {
+                if let Some(child) = run.children.get_mut(&k) {
+                    child.placement = Some(id)
+                }
+            }
+            waits = frame.waits;
+            placement = frame.placement;
             resume = Some(frame.address)
         }
         while let Some(step) = self.steps.get(pc) {
@@ -526,6 +720,9 @@ impl Flow {
                         if address.split('#').next() != Some(format!("{prefix}{}", s.id).as_str()) {
                             return Err(Error("interrupt address mismatch".into()));
                         }
+                        m.root
+                            .at(&address)
+                            .emit(crate::EventKind::Resume, Value::Null);
                         m.answers.push(
                             m.answer
                                 .take()
@@ -551,21 +748,53 @@ impl Flow {
                     }
                 }
                 Step::Decide(id, choose, branches, fallback) => {
-                    let ctx = m.next(prefix, id)?;
-                    let choice = run.invoke(&ctx, choose)?;
-                    let s = branches
-                        .iter()
-                        .find(|s| s.id == choice)
-                        .or_else(|| branches.iter().find(|s| Some(&s.id) == fallback.as_ref()))
-                        .ok_or_else(|| Error(format!("unknown branch {choice} at {id}")))?;
-                    ctx.emit(crate::EventKind::Branch, json!({"selected":s.id}));
-                    for other in branches.iter().filter(|b| b.id != s.id) {
-                        other.skipped(&ctx, false)
+                    let s = if let Some(address) = resume.take() {
+                        m.answers.push(
+                            m.answer
+                                .take()
+                                .ok_or_else(|| Error("missing decision answer".into()))?,
+                        );
+                        branches
+                            .iter()
+                            .find(|b| address.starts_with(&format!("{prefix}{}#", b.id)))
+                            .ok_or_else(|| Error("unknown waiting branch".into()))?
+                    } else {
+                        let ctx = m.next(prefix, id)?;
+                        let choice = run.invoke(&ctx, choose)?;
+                        let s = branches
+                            .iter()
+                            .find(|s| s.id == choice)
+                            .or_else(|| branches.iter().find(|s| Some(&s.id) == fallback.as_ref()))
+                            .ok_or_else(|| Error(format!("unknown branch {choice} at {id}")))?;
+                        ctx.emit(crate::EventKind::Branch, json!({"selected":s.id}));
+                        m.controls("decision", 1);
+                        for other in branches.iter().filter(|b| b.id != s.id) {
+                            other.skipped(&ctx, false)
+                        }
+                        s
+                    };
+                    let ctx = m.next(prefix, &s.id)?;
+                    if !m.answers.is_empty() {
+                        ctx.emit(crate::EventKind::Resume, Value::Null)
                     }
-                    if run.stage(s, m.next(prefix, &s.id)?)? {
+                    let (result, mut pending) =
+                        s.prepare(&run.state, None, ctx.clone(), &m.answers);
+                    result?;
+                    let stop = pending.stop;
+                    let question = pending.question.take();
+                    run.commit(&ctx, pending)?;
+                    if let Some(data) = question {
+                        ctx.emit(crate::EventKind::Pause, Value::Null);
+                        m.pause(format!("{prefix}{}", s.id), data);
+                        m.capture(pc, run, ctx.id);
+                        return Ok(());
+                    }
+                    m.answers.clear();
+                    if stop {
                         break;
                     }
                     if let Some(target) = &s.loop_target {
+                        m.back_edge(prefix, target)?;
                         pc = self.steps[..=pc]
                             .iter()
                             .position(|n| n.id() == Some(target))
@@ -574,12 +803,24 @@ impl Flow {
                     }
                 }
                 Step::Select(id, choose, branches, policy) => {
-                    let ctx = m.next(prefix, id)?;
-                    let selected = run.invoke(&ctx, choose)?;
-                    ctx.emit(crate::EventKind::Branches, json!(selected));
-                    for other in branches.iter().filter(|b| !selected.contains(&b.id)) {
-                        other.skipped(&ctx, true)
-                    }
+                    let selected = if resume.take().is_some() {
+                        waits
+                            .iter()
+                            .map(|w: &crate::execution::BranchWait| w.name.clone())
+                            .collect()
+                    } else {
+                        let ctx = m.next(prefix, id)?;
+                        let selected = run.invoke(&ctx, choose)?;
+                        ctx.emit(crate::EventKind::Branches, json!(selected));
+                        m.controls(
+                            "selection",
+                            branches.iter().filter(|b| selected.contains(&b.id)).count(),
+                        );
+                        for other in branches.iter().filter(|b| !selected.contains(&b.id)) {
+                            other.skipped(&ctx, true)
+                        }
+                        selected
+                    };
                     run.fork(
                         m,
                         prefix,
@@ -587,11 +828,27 @@ impl Flow {
                             .iter()
                             .filter(|s| selected.contains(&s.id))
                             .collect(),
-                        *policy,
+                        policy.unwrap_or(m.root.options.failure_policy),
+                        std::mem::take(&mut waits),
+                        pc,
                     )?;
+                    if m.paused.is_some() {
+                        return Ok(());
+                    }
                 }
                 Step::Fork(branches, policy) => {
-                    run.fork(m, prefix, branches.iter().collect(), *policy)?
+                    resume.take();
+                    run.fork(
+                        m,
+                        prefix,
+                        branches.iter().collect(),
+                        policy.unwrap_or(m.root.options.failure_policy),
+                        std::mem::take(&mut waits),
+                        pc,
+                    )?;
+                    if m.paused.is_some() {
+                        return Ok(());
+                    }
                 }
                 Step::Loop(id, target, until) => {
                     let ctx = m.next(prefix, id)?;
@@ -601,6 +858,7 @@ impl Flow {
                         json!({"target":target,"repeat":!done}),
                     );
                     if !done {
+                        m.back_edge(prefix, target)?;
                         pc = self.steps[..pc]
                             .iter()
                             .position(|s| s.id() == Some(target))
@@ -624,34 +882,62 @@ impl Flow {
                         return Ok(());
                     }
                 }
-                Step::Mount(id, child, input, output) => {
+                Step::Mount(id, child, mapping) => {
                     let loading = resume.take();
                     let ctx = if let Some(addr) = &loading {
                         m.root.at(addr)
                     } else {
                         m.next(prefix, id)?
                     };
+                    let mut parent = Scope::new(&run.state, None, ctx.clone());
                     let lazy;
                     let flow = match child {
                         Child::Ready(flow) => flow,
+                        Child::Dynamic(resolve) => {
+                            lazy = resolve(&mut parent)?;
+                            lazy.validate()?;
+                            ctx.emit(crate::EventKind::Structure, json!({"nodes":lazy.nodes()}));
+                            &lazy
+                        }
                         Child::Lazy(resolve) => {
                             lazy = resolve()?;
                             lazy.validate()?;
                             &lazy
                         }
                     };
-                    let mut parent = Scope::new(&run.state, None, ctx.clone());
                     let mut inner = Run::default();
                     let mut child_context = m.root.child(&ctx.id);
-                    let mut seed = Scope::new(&inner.state, None, child_context.at(&ctx.id));
-                    for (dest, src) in input {
-                        seed.set(dest, parent.read(src)?.clone())?
+                    let inputs = if let Some(saved) = placement.take() {
+                        if saved.shape != flow.checkpoint_shape() {
+                            return Err(Error("child implementation changed".into()));
+                        }
+                        parent.reads = saved.reads;
+                        parent.read_attempts = saved.attempts;
+                        parent.pending = saved.pending;
+                        saved.seed
+                    } else {
+                        let mut seed = Scope::new(&inner.state, None, child_context.at(&ctx.id));
+                        mapping.seed(&mut parent, &mut seed)?;
+                        let seed = seed.finish();
+                        if let Some(bundle) = seed.apply(&mut inner.state)
+                            && !bundle.trace.is_empty()
+                        {
+                            child_context.at(&ctx.id).emit(
+                                crate::EventKind::Commit,
+                                json!({"writes":bundle.trace,"seed":true}),
+                            );
+                            inner.record.commit_log.push(bundle)
+                        }
+                        inner.state.clone()
+                    };
+                    child_context.bind(flow, inputs.clone())?;
+                    ctx.emit(
+                        crate::EventKind::Mount,
+                        json!({"id":id,"resuming":loading.is_some()}),
+                    );
+                    if ctx.options.capture.handoffs {
+                        ctx.emit(crate::EventKind::Handoff,json!({"direction":"in","child":ctx.id,"mapping":mapping.describe(),"reads":parent.reads,"keys":inputs.keys().collect::<Vec<_>>()}))
                     }
-                    let seed = seed.finish();
-                    if let Some(bundle) = seed.apply(&mut inner.state) {
-                        inner.record.commit_log.push(bundle)
-                    }
-                    child_context.bind(flow, inner.state.clone())?;
                     if let Some(log) = &child_context.log {
                         log.open(&inner.record.initial_state, Some(id))?;
                         let initial = if loading.is_some() {
@@ -682,17 +968,34 @@ impl Flow {
                     }
                     result?;
                     if m.paused.is_some() {
+                        let saved = crate::execution::Placement {
+                            seed: inputs,
+                            reads: parent.reads,
+                            attempts: parent.read_attempts,
+                            pending: parent.pending,
+                            shape: flow.checkpoint_shape(),
+                        };
                         m.capture(pc, run, ctx.id);
+                        m.paused
+                            .as_mut()
+                            .unwrap()
+                            .frames
+                            .front_mut()
+                            .unwrap()
+                            .placement = Some(saved);
                         return Ok(());
                     }
-                    for (dest, src) in output {
-                        let value = inner
-                            .state
-                            .get(src)
-                            .ok_or_else(|| Error(format!("missing output {src} from {id}")))?;
-                        parent.set(dest, value.clone())?
-                    }
+                    mapping.apply(id, &inner.state, &mut parent)?;
                     let pending = parent.finish();
+                    if ctx.options.capture.handoffs {
+                        ctx.emit(crate::EventKind::Handoff,json!({"direction":"out","child":ctx.id,"mapping":mapping.describe(),"writes":pending.bundle.as_ref().map(|b|b.trace.iter().map(|t|&t.path).collect::<Vec<_>>())}))
+                    }
+                    if mapping.require_commit
+                        && pending.bundle.as_ref().is_none_or(|b| b.trace.is_empty())
+                    {
+                        return Err(Error(format!("no recorded settlement for {id}")));
+                    }
+                    inner.placement = Some(ctx.id.clone());
                     run.keep_child(id, inner);
                     run.commit(&ctx, pending)?;
                     run.phase(&ctx, Phase::Exit)?;
@@ -718,7 +1021,14 @@ impl Flow {
                         .map(|(i, item)| Ok((format!("{id}~{i}"), build(&item, i)?, item)))
                         .collect::<Result<Vec<_>>>()?;
                     let mut fan = Run::default();
-                    let output = fan.fanout(m, prefix, jobs, *policy, depth)?;
+                    let mut output = fan.fanout(m, prefix, jobs, *policy, depth)?;
+                    if let Some(project) = self.projections.get(id) {
+                        for (i, item) in output.iter_mut().enumerate() {
+                            if let Some(fields) = item.as_object() {
+                                *item = project(i, fields)?
+                            }
+                        }
+                    }
                     scope.set(into, Value::Array(output))?;
                     let mut pending = scope.finish();
                     if !fan.record.commit_log.is_empty()
@@ -740,23 +1050,14 @@ impl Flow {
 }
 
 impl Run {
-    fn stage(&mut self, stage: &Stage, ctx: Context) -> Result<bool> {
-        let (result, pending) = stage.prepare(&self.state, None, ctx.clone(), &[]);
-        if pending.question.is_some() {
-            return Err(Error("interrupt requires a sequential stage".into()));
-        }
-        result?;
-        let stop = pending.stop;
-        self.commit(&ctx, pending)?;
-        Ok(stop)
-    }
     pub(crate) fn keep_child(&mut self, id: &str, child: Run) {
         if let Some(prev) = self.children.insert(id.into(), child)
-            && let Some(address) = prev
-                .record
-                .commit_log
-                .first()
-                .map(|b| b.runtime_stage_id.clone())
+            && let Some(address) = prev.placement.clone().or_else(|| {
+                prev.record
+                    .commit_log
+                    .first()
+                    .map(|b| b.runtime_stage_id.clone())
+            })
         {
             self.children.insert(address, prev);
         }

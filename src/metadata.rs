@@ -58,6 +58,15 @@ impl TimeBudget {
         backoff_ms = backoff_ms
             .saturating_add(ms(retry.delay(32)).saturating_mul(waits.saturating_sub(31) as u64))
             .min(MAX);
+        if retry.computed.is_some() {
+            backoff_ms = ms(retry.cap.unwrap_or(Duration::MAX))
+                .saturating_mul(waits as u64)
+                .min(MAX)
+        } else {
+            backoff_ms = backoff_ms
+                .saturating_add(ms(retry.jitter).saturating_mul(waits as u64))
+                .min(MAX)
+        }
         let worst_ms = timeout_ms.map(|t| {
             t.saturating_mul(retry.attempts as u64)
                 .saturating_add(backoff_ms)
@@ -129,6 +138,15 @@ fn base(id: &str, kind: &str) -> Value {
 impl Stage {
     fn spec(&self) -> Value {
         let mut n = base(&self.id, "stage");
+        if let Some(name) = &self.name {
+            n["name"] = json!(name)
+        }
+        if let Some(description) = &self.description {
+            n["description"] = json!(description)
+        }
+        if let Some(o) = &self.outside {
+            n["outsideInputs"] = o.clone()
+        }
         if self.configured_retry {
             n["retryAttempts"] = json!(self.retry.attempts);
             if let Some(t) = self.retry.timeout {
@@ -142,6 +160,9 @@ impl Stage {
             n["type"] = json!("streaming");
             n["isStreaming"] = json!(true);
             n["streamId"] = json!(s)
+        }
+        if let Some(target) = &self.converge {
+            n["convergeAt"] = json!(target)
         }
         if let Some(t) = &self.loop_target {
             n["loopTarget"] = json!(t)
@@ -252,6 +273,7 @@ impl Flow {
                 Step::Each(_, _, into, ..) => {
                     format!("{id} — Runs one branch per item into '{into}'")
                 }
+                Step::Mount(_, Child::Dynamic(_), ..) => format!("[Dynamic Sub-Execution: {id}]"),
                 Step::Mount(_, Child::Lazy(_), ..) => format!("[Lazy Sub-Execution: {id}]"),
                 Step::Mount(_, Child::Ready(child), ..) => format!(
                     "[Sub-Execution: {id}] — {}",

@@ -90,10 +90,18 @@ fn timestamp() -> u64 {
 }
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+pub(crate) fn identity() -> String {
+    format!(
+        "{}-{}-{}",
+        timestamp(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
 #[derive(Clone)]
 pub(crate) struct Log {
     sink: Arc<dyn Sink>,
-    run_id: String,
+    pub(crate) run_id: String,
     path: Vec<String>,
     count: Arc<AtomicUsize>,
 }
@@ -101,12 +109,7 @@ impl Log {
     pub fn new(sink: Arc<dyn Sink>) -> Self {
         Self {
             sink,
-            run_id: format!(
-                "{}-{}-{}",
-                timestamp(),
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ),
+            run_id: identity(),
             path: vec![],
             count: Arc::default(),
         }
@@ -140,6 +143,9 @@ impl Log {
         self.write(json!({"kind":"commit","bundle":bundle}))?;
         self.count.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+    pub fn note(&self, kind: &str, data: Value) -> Result<()> {
+        self.write(json!({"kind":"note","note":kind,"data":data}))
     }
     pub fn close(&self, outcome: &str) -> Result<()> {
         self.write(

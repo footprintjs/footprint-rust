@@ -336,6 +336,18 @@ function comparable(record, branches) {
 }
 function compare(actual, state, record, branches = []) {
   assert.deepEqual(actual.state, json(state));
+  function history(source) {
+    const states = [source.initialState];
+    for (let i = 0; i < source.commitLog.length; i++) {
+      const replay = stateAt(json(source), i);
+      assert.equal(replay.skipped, undefined);
+      states.push(json(replay.state));
+    }
+    return states;
+  }
+  assert.deepEqual(history(actual.record), actual.prefixes);
+  if (!branches.length) assert.deepEqual(history(record), actual.prefixes);
+  else history(record);
   for (const source of [actual.record, record]) {
     const replay = stateAt(json(source), source.commitLog.length - 1);
     assert.equal(replay.skipped, undefined);
@@ -401,7 +413,14 @@ for (const [name, builder] of Object.entries(flows)) {
         ? ['a', 'b']
         : [];
     compare(rust, snapshot.sharedState, snapshot, siblings);
-    const paths = Object.keys(snapshot.subflowResults ?? {}).filter((k) => !k.includes('#'));
+    const results = snapshot.subflowResults ?? {};
+    const paths = Object.keys(results).filter(
+      (k) =>
+        !k.includes('#') ||
+        (results[k].treeContext !== results[k.split('#')[0]]?.treeContext &&
+          JSON.stringify(results[k].treeContext.history) !==
+            JSON.stringify(results[k.split('#')[0]]?.treeContext.history))
+    );
     assert.deepEqual(Object.keys(rust.children).sort(), paths.sort());
     for (const path of paths) {
       const ctx = snapshot.subflowResults[path].treeContext;
@@ -419,7 +438,7 @@ for (const [name, builder] of Object.entries(flows)) {
       const saved = stateAt(log.source(), log.commitLog.length - 1);
       assert.equal(saved.skipped, undefined);
       if (log.address.logRunId !== session) continue;
-      const stage = log.address.drillPath[0]?.split('#')[0];
+      const stage = log.address.drillPath.at(-1)?.split('#')[0];
       assert.deepEqual(json(saved.state), stage ? rust.children[stage].state : rust.state);
     }
     assert.ok(stored.root(session));

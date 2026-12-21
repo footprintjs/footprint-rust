@@ -31,6 +31,10 @@ pub enum FailurePolicy {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Event {
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub sequence: usize,
     pub runtime_stage_id: String,
     pub kind: crate::EventKind,
     pub data: Value,
@@ -103,12 +107,22 @@ pub type Validator = Arc<dyn Fn(&Value) -> Result<()> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Options {
+    pub defaults: State,
+    pub read_only: State,
+    pub protection: crate::Protection,
+    pub capture: crate::Capture,
+    pub encoding: crate::Encoding,
+    pub failure_policy: FailurePolicy,
     pub resources: crate::Resources,
     pub sink: Option<Arc<dyn crate::Sink>>,
     pub input: Value,
     pub env: State,
     pub initial_state: State,
     pub max_iterations: usize,
+    pub count_back_edges: bool,
+    pub qualify_branches: bool,
+    pub revision: String,
+    pub max_concurrency: usize,
     pub max_depth: usize,
     pub max_stages: usize,
     pub timeout: Option<Duration>,
@@ -122,15 +136,30 @@ pub struct Options {
     pub validate_input: Option<Validator>,
     pub validate_output: Option<Validator>,
 }
+static PARALLELISM: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    std::thread::available_parallelism()
+        .map_or(2, usize::from)
+        .clamp(2, 32)
+});
 impl Default for Options {
     fn default() -> Self {
         Self {
+            defaults: State::new(),
+            read_only: State::new(),
+            protection: Default::default(),
+            capture: Default::default(),
+            encoding: Default::default(),
+            failure_policy: Default::default(),
             resources: crate::Resources::default(),
             sink: None,
             input: json!({}),
             env: State::new(),
             initial_state: State::new(),
             max_iterations: 1000,
+            count_back_edges: false,
+            qualify_branches: false,
+            revision: "1".into(),
+            max_concurrency: *PARALLELISM,
             max_depth: 500,
             max_stages: usize::MAX,
             timeout: None,
@@ -191,6 +220,8 @@ impl Options {
     }
 }
 
+type Delay = Arc<dyn Fn(usize, &Error) -> Result<Duration> + Send + Sync>;
+type CheckedFilter = Arc<dyn Fn(&Error) -> Result<bool> + Send + Sync>;
 type RetryIf = Arc<dyn Fn(&Error) -> bool + Send + Sync>;
 #[derive(Clone)]
 pub struct Retry {
@@ -199,6 +230,9 @@ pub struct Retry {
     pub cap: Option<Duration>,
     pub exponential: bool,
     pub timeout: Option<Duration>,
+    pub computed: Option<Delay>,
+    pub checked_filter: Option<CheckedFilter>,
+    pub jitter: Duration,
     pub retry_on: Option<RetryIf>,
 }
 impl Default for Retry {
@@ -209,6 +243,9 @@ impl Default for Retry {
             cap: None,
             exponential: false,
             timeout: None,
+            computed: None,
+            checked_filter: None,
+            jitter: Duration::ZERO,
             retry_on: None,
         }
     }
@@ -234,9 +271,49 @@ impl Retry {
         self.timeout = Some(duration);
         self
     }
+    pub fn try_retry_if(
+        mut self,
+        f: impl Fn(&Error) -> Result<bool> + Send + Sync + 'static,
+    ) -> Self {
+        self.checked_filter = Some(Arc::new(f));
+        self
+    }
     pub fn retry_if(mut self, f: impl Fn(&Error) -> bool + Send + Sync + 'static) -> Self {
         self.retry_on = Some(Arc::new(f));
         self
+    }
+    pub fn computed(
+        mut self,
+        cap: Duration,
+        f: impl Fn(usize, &Error) -> Result<Duration> + Send + Sync + 'static,
+    ) -> Self {
+        self.cap = Some(cap);
+        self.computed = Some(Arc::new(f));
+        self
+    }
+    pub fn jitter(mut self, max: Duration) -> Self {
+        self.jitter = max;
+        self
+    }
+    pub fn delay_for(&self, n: usize, error: &Error) -> Result<Duration> {
+        let base = if let Some(f) = &self.computed {
+            f(n, error)?
+        } else {
+            self.delay(n)
+        };
+        let jitter = if self.jitter.is_zero() {
+            Duration::ZERO
+        } else {
+            use std::hash::{BuildHasher, RandomState};
+            Duration::from_nanos(
+                RandomState::new().hash_one(n)
+                    % (self.jitter.as_nanos().min((u64::MAX - 1) as u128) as u64 + 1),
+            )
+        };
+        Ok(base
+            .saturating_add(jitter)
+            .min(self.cap.unwrap_or(Duration::MAX))
+            .max(error.retry_after().unwrap_or_default()))
     }
     pub fn delay(&self, attempt: usize) -> Duration {
         let factor = if self.exponential {
@@ -252,6 +329,7 @@ impl Retry {
 
 #[derive(Clone, Debug)]
 pub struct Attempt {
+    pub series: String,
     pub number: usize,
     pub of: usize,
     pub target: String,
@@ -260,6 +338,12 @@ pub struct Attempt {
 
 #[derive(Clone)]
 pub struct Context {
+    pub(crate) paused_attempt: Arc<AtomicBool>,
+    pub(crate) operations: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    sequence: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) counter: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) depth: usize,
+    identity: Arc<std::sync::OnceLock<String>>,
     mounted_input: Option<Arc<Value>>,
     correlation: Option<Arc<crate::Correlation>>,
     pub(crate) marks: Arc<Mutex<Vec<String>>>,
@@ -273,6 +357,9 @@ pub struct Context {
 
 impl Context {
     pub(crate) fn root(mut options: Options, budget: Option<Duration>) -> Result<Self> {
+        if options.max_concurrency == 0 {
+            return Err(Error("max_concurrency must be positive".into()));
+        }
         let correlation = crate::correlation::admit(&mut options.env)?.map(Arc::new);
         let now = Instant::now();
         let deadline = options
@@ -286,6 +373,12 @@ impl Context {
             )
             .min();
         let ctx = Self {
+            paused_attempt: Default::default(),
+            operations: Default::default(),
+            sequence: Default::default(),
+            counter: Default::default(),
+            depth: 0,
+            identity: Default::default(),
             mounted_input: None,
             correlation,
             marks: Arc::new(Mutex::new(options.redacted_keys.clone())),
@@ -294,6 +387,7 @@ impl Context {
             id: "root".into(),
             deadline,
             attempt: Attempt {
+                series: String::new(),
                 number: 1,
                 of: 1,
                 target: "root".into(),
@@ -306,6 +400,7 @@ impl Context {
     }
     pub(crate) fn child(&self, address: &str) -> Self {
         let mut child = self.clone();
+        child.depth += 1;
         child.mounted_input = Some(Arc::new(json!({})));
         child.log = self.log.as_ref().map(|log| log.child(address));
         child
@@ -327,6 +422,7 @@ impl Context {
         let mut ctx = self.clone();
         ctx.id = id.to_owned();
         ctx.attempt.target = id.to_owned();
+        ctx.attempt.series = id.into();
         ctx
     }
     pub(crate) fn hidden(&self) -> Vec<String> {
@@ -341,6 +437,12 @@ impl Context {
     pub fn correlation(&self) -> Option<&crate::Correlation> {
         self.correlation.as_deref()
     }
+    pub fn run_id(&self) -> &str {
+        self.log.as_ref().map_or_else(
+            || self.identity.get_or_init(crate::sinks::identity).as_str(),
+            |l| l.run_id.as_str(),
+        )
+    }
     pub fn runtime_stage_id(&self) -> &str {
         &self.id
     }
@@ -352,11 +454,20 @@ impl Context {
             .map(|d| d.saturating_duration_since(Instant::now()))
     }
     pub fn check(&self) -> Result<()> {
+        self.check_with(Instant::now)
+    }
+    fn check_with(&self, now: impl FnOnce() -> Instant) -> Result<()> {
         if self.options.cancel.cancelled() {
-            return Err(Error("execution cancelled".into()));
+            return Err(Error::new(
+                crate::FailureKind::Cancelled,
+                "execution cancelled",
+            ));
         }
-        if self.remaining() == Some(Duration::ZERO) {
-            return Err(Error(format!("deadline exceeded at {}", self.id)));
+        if self.deadline.is_some_and(|deadline| now() >= deadline) {
+            return Err(Error::new(
+                crate::FailureKind::Deadline,
+                format!("deadline exceeded at {}", self.id),
+            ));
         }
         Ok(())
     }
@@ -366,18 +477,26 @@ impl Context {
         }
         crate::inspect::mask(&mut data, &self.hidden());
         let ev = Event {
+            run_id: self.run_id().to_owned(),
+            sequence: self.sequence.fetch_add(1, Ordering::Relaxed),
             runtime_stage_id: self.id.clone(),
             kind,
             data,
         };
         for o in &self.options.observers {
-            o.observe(&ev)
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| o.observe(&ev)));
         }
     }
     pub(crate) fn stream(&self, token: Stream) {
         let name = self.stream_id.as_deref().unwrap_or(&self.id);
-        if let Some(f) = &self.options.stream {
-            f(name, token.clone())
+        if let Some(f) = &self.options.stream
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(name, token.clone())))
+                .is_err()
+        {
+            self.emit(
+                crate::EventKind::Warning,
+                json!({"stream":name,"reason":"handler failure"}),
+            )
         }
         match token {
             Stream::Start => self.emit(crate::EventKind::StreamStart, json!(name)),
@@ -403,6 +522,7 @@ impl Context {
         for n in 1..=retry.attempts {
             self.check()?;
             let mut attempt = self.clone();
+            attempt.paused_attempt = Default::default();
             attempt.attempt.number = n;
             attempt.attempt.of = retry.attempts;
             attempt.attempt.target = target.into();
@@ -412,50 +532,135 @@ impl Context {
             }
             let answer = attempt.check().and_then(|_| body(&attempt));
             let answer = attempt.check().and(answer);
-            let retrying = answer.as_ref().is_err_and(|e| {
+            let mut retrying = answer.as_ref().is_err_and(|e| {
                 n < retry.attempts
+                    && !matches!(
+                        e.kind(),
+                        crate::FailureKind::UnknownEffect
+                            | crate::FailureKind::Cancelled
+                            | crate::FailureKind::Declared
+                    )
                     && self.check().is_ok()
                     && retry.retry_on.as_ref().is_none_or(|f| f(e))
             });
-            if !self.options.observers.is_empty() {
+            let mut filter_error = None;
+            if retrying
+                && let Some(f) = &retry.checked_filter
+                && let Err(error) = &answer
+            {
+                match f(error) {
+                    Ok(next) => retrying = next,
+                    Err(e) => {
+                        retrying = false;
+                        filter_error = Some(e)
+                    }
+                }
+            }
+            let mut delay = Duration::ZERO;
+            let mut blocked = false;
+            if retrying && let Err(error) = &answer {
+                match retry.delay_for(n, error) {
+                    Ok(d) => {
+                        delay = d;
+                        blocked = self.remaining().is_some_and(|remaining| d >= remaining);
+                        if blocked {
+                            retrying = false;
+                            filter_error = Some(Error::new(
+                                crate::FailureKind::Deadline,
+                                "deadline prevents retry",
+                            ))
+                        }
+                    }
+                    Err(error) => {
+                        retrying = false;
+                        filter_error = Some(error)
+                    }
+                }
+            }
+            if !self.options.observers.is_empty()
+                || self.log.is_some() && (retry.attempts > 1 || kind == "call")
+            {
                 let outcome = if self.options.cancel.cancelled() {
                     "aborted"
                 } else if attempt.remaining() == Some(Duration::ZERO) {
                     "timeout"
+                } else if attempt.paused_attempt.load(Ordering::Relaxed) {
+                    "paused"
                 } else if answer.is_ok() {
                     "ok"
                 } else {
                     "failed"
                 };
-                let next = if retrying {
+                let next = if outcome == "paused" {
+                    "stop"
+                } else if retrying {
                     "retry"
                 } else if answer.is_ok() {
                     "done"
                 } else {
                     "stop"
                 };
-                self.emit(crate::EventKind::Attempt,json!({
-                    "kind":kind,"target":target,"attempt":n,"of":retry.attempts,
-                    "outcome":outcome,"next":next,"durationMicros":start.elapsed().as_micros() as u64
-                }));
+                let reason = match outcome {
+                    "ok" => "answered",
+                    "paused" => "paused",
+                    "aborted" => "cancelled",
+                    _ if blocked => "insufficient-time",
+                    _ if filter_error.is_some() => "policy-failed",
+                    _ if retrying => "retryable",
+                    _ if n == retry.attempts => "exhausted",
+                    _ => "filtered",
+                };
+                let duration = start.elapsed();
+                let record = json!({
+                    "series":self.attempt.series, "kind":kind, "target":target,
+                    "attempt":n, "of":retry.attempts, "category":answer.as_ref().err().map(Error::kind),
+                    "durationMicros":duration.as_micros()as u64,"durationMs":duration.as_millis()as u64,
+                    "outcome":outcome,"next":next,"reason":reason,
+                    "decision":{"chosen":next,"remainingAttempts":retry.attempts-n,"delayMs":delay.as_millis()as u64}
+                });
+                if !self.options.observers.is_empty() {
+                    self.emit(crate::EventKind::Attempt, record.clone());
+                }
+                if let Some(log) = &self.log
+                    && (retry.attempts > 1 || kind == "call")
+                {
+                    let mut detail = json!({"record":record});
+                    crate::inspect::mask(&mut detail, &self.hidden());
+                    log.note("attempt", detail)?;
+                }
+            }
+            if let Some(e) = filter_error {
+                return Err(e);
             }
             if !retrying {
                 return answer;
             }
-            let delay = retry.delay(n);
+
             self.emit(
                 crate::EventKind::Retry,
                 json!({"target":target,"attempt":n,"delayMs":delay.as_millis() as u64}),
             );
-            if self.remaining().is_some_and(|d| delay >= d) {
-                return Err(Error("deadline prevents retry".into()));
-            }
-            let wait = Instant::now();
-            while let Some(left) = delay.checked_sub(wait.elapsed()) {
-                self.check()?;
-                std::thread::sleep(left.min(Duration::from_millis(10)));
-            }
+            self.wait(delay)?;
         }
         unreachable!()
     }
+}
+
+#[test]
+fn deterministic_deadline_boundary_and_cancellation_precedence() -> Result<()> {
+    let mut ctx = Context::root(Options::default(), None)?;
+    let start = Instant::now();
+    let stop = start + Duration::from_nanos(5);
+    ctx.deadline = Some(stop);
+    ctx.check_with(|| stop - Duration::from_nanos(1))?;
+    assert_eq!(
+        ctx.check_with(|| stop).unwrap_err().kind(),
+        crate::FailureKind::Deadline
+    );
+    ctx.options.cancel.cancel();
+    assert_eq!(
+        ctx.check_with(|| stop).unwrap_err().kind(),
+        crate::FailureKind::Cancelled
+    );
+    Ok(())
 }

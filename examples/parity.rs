@@ -249,16 +249,38 @@ fn main() -> Result<()> {
         if !matches!(name.as_str(), "redacted" | "derive-hidden") {
             assert_eq!(snapshot.shared_state, run.state, "{name} replay");
         }
-        let children: serde_json::Map<_, _> = run
-            .children
-            .iter()
-            .map(|(id, r)| (id.clone(), json!({"state":r.state,"record":r.record})))
-            .collect();
+        fn flatten(
+            run: &footprint_rs::Run,
+            prefix: &str,
+            out: &mut serde_json::Map<String, Value>,
+        ) -> Result<()> {
+            for (id, r) in &run.children {
+                let name = if id.contains('#') {
+                    id.to_owned()
+                } else {
+                    format!("{prefix}{id}")
+                };
+                let states = (0..=r.record.commit_log.len())
+                    .map(|i| r.record.after(i))
+                    .collect::<Result<Vec<_>>>()?;
+                out.insert(
+                    name.clone(),
+                    json!({"state":r.record.replay()?,"record":r.record,"prefixes":states}),
+                );
+                flatten(r, &format!("{name}/"), out)?;
+            }
+            Ok(())
+        }
+        let mut children = serde_json::Map::new();
+        flatten(&run, "", &mut children)?;
+        let prefixes = (0..=run.record.commit_log.len())
+            .map(|i| run.record.after(i))
+            .collect::<Result<Vec<_>>>()?;
         let metadata = json!({
             "spec":flow.to_spec(),"mounts":flow.list_mounts(),"mcp":flow.to_mcp_tool(),"openapi":flow.to_openapi(),"budget":flow.time_budget()
         });
         data.insert(name,json!({
-                "state":snapshot.shared_state,"record":run.record,"children":children,
+                "state":snapshot.shared_state,"record":run.record,"prefixes":prefixes,"children":children,
                 "tokens":*tokens.lock().unwrap(),"question":question,"entries":sink.entries(),"metadata":metadata
             }));
     }

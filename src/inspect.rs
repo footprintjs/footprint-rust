@@ -57,7 +57,11 @@ pub(crate) fn diagram(nodes: &[Node]) -> String {
                 for (j, b) in node.children.iter().enumerate() {
                     let branch = format!("{name}_b{j}");
                     out.push_str(&format!("  {name} --> {branch}[\"{}\"]\n", b.id));
-                    if let Some(target) = &b.loop_target
+                    if let Some(target) = b.details.as_ref().and_then(|d| d["convergeAt"].as_str())
+                        && let Some(k) = nodes.iter().position(|n| n.id == target)
+                    {
+                        out.push_str(&format!("  {branch} --> {prefix}n{k}\n"))
+                    } else if let Some(target) = &b.loop_target
                         && let Some(k) = nodes.iter().position(|n| n.id == *target)
                     {
                         out.push_str(&format!("  {branch} -->|repeat| {prefix}n{k}\n"))
@@ -74,27 +78,66 @@ pub(crate) fn diagram(nodes: &[Node]) -> String {
     out
 }
 
-pub(crate) fn mask(v: &mut Value, keys: &[String]) {
+/// Keys can be exact, dotted suffixes or '*' globs within a segment.
+pub(crate) fn matches_key(pattern: &str, path: &str) -> bool {
+    fn segment(p: &str, s: &str) -> bool {
+        if !p.contains('*') {
+            return p == s;
+        }
+        let mut parts = p.split('*');
+        let prefix = parts.next().unwrap();
+        let Some(mut rest) = s.strip_prefix(prefix) else {
+            return false;
+        };
+        let suffix = parts.next_back().unwrap();
+        let Some(mid) = rest.strip_suffix(suffix) else {
+            return false;
+        };
+        rest = mid;
+        for word in parts {
+            let Some((_, next)) = rest.split_once(word) else {
+                return false;
+            };
+            rest = next
+        }
+        true
+    }
+    let mut values = path.rsplit('.');
+    pattern
+        .rsplit('.')
+        .all(|p| values.next().is_some_and(|s| segment(p, s)))
+}
+pub(crate) fn mask_field(path: &str, v: &mut Value, keys: &[String]) {
     if keys.is_empty() {
         return;
     }
+    if !path.is_empty() && keys.iter().any(|k| matches_key(k, path)) {
+        *v = json!("REDACTED");
+        return;
+    }
+    let join = |field: &str| {
+        if path.is_empty() {
+            field.to_owned()
+        } else {
+            format!("{path}.{field}")
+        }
+    };
     match v {
-        Value::Object(fields) => {
-            for (k, v) in fields {
-                if keys.contains(k) {
-                    *v = json!("REDACTED")
-                } else {
-                    mask(v, keys)
-                }
+        Value::Object(map) => {
+            for (k, v) in map {
+                mask_field(&join(k), v, keys)
             }
         }
         Value::Array(values) => {
-            for v in values {
-                mask(v, keys)
+            for (i, v) in values.iter_mut().enumerate() {
+                mask_field(&join(&i.to_string()), v, keys)
             }
         }
         _ => {}
     }
+}
+pub(crate) fn mask(v: &mut Value, keys: &[String]) {
+    mask_field("", v, keys)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -167,6 +210,14 @@ impl Record {
                 }
             })
             .collect()
+    }
+    pub fn last_writer_segments(&self, path: &[&str]) -> Option<&str> {
+        let name = path.join("\u{1f}");
+        self.commit_log
+            .iter()
+            .rev()
+            .find(|b| b.trace.iter().any(|t| t.path == name))
+            .map(|b| b.runtime_stage_id.as_str())
     }
     pub fn last_writer(&self, path: &str) -> Option<&str> {
         let name = path.replace('.', "\u{1f}");

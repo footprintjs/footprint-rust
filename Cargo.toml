@@ -12,3 +12,6 @@ serde_json = "1"
 [[bench]]
 name = "recording"
 harness = false
+
+[dev-dependencies]
+stats_alloc = "0.1.10"

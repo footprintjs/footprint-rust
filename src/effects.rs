@@ -54,6 +54,15 @@ impl Scope<'_> {
             {
                 send_ctx.deadline = Some(bound.deadline.map_or(end, |d| d.min(end)));
             }
+            {
+                let mut seen = bound.operations.lock().unwrap_or_else(|e| e.into_inner());
+                if !seen.insert(key.to_owned()) {
+                    return Err(Error::new(
+                        crate::FailureKind::UnknownEffect,
+                        "operation already sent",
+                    ));
+                }
+            }
             let sent = send_ctx.check().and_then(|_| send(&send_ctx));
             let error = match send_ctx.check().and(sent) {
                 Ok(value) => return Ok(value),
@@ -70,13 +79,21 @@ impl Scope<'_> {
                 crate::EventKind::Reconcile,
                 json!({"target":target,"effect":name,"attempt":bound.attempt().number}),
             );
-            match effect? {
+            match effect.map_err(|e| Error::new(crate::FailureKind::UnknownEffect, e.0))? {
                 Effect::Applied(value) => Ok(value),
                 Effect::None => {
+                    bound
+                        .operations
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(key);
                     cleared.store(true, Ordering::Release);
                     Err(error)
                 }
-                Effect::Unknown => Err(Error(format!("unknown effect for {target}"))),
+                Effect::Unknown => Err(Error::new(
+                    crate::FailureKind::UnknownEffect,
+                    format!("unknown effect for {target}"),
+                )),
             }
         })
     }

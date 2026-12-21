@@ -1,5 +1,6 @@
 import { binary, checkPin, runner, trace, json, js } from './reference.mjs';
 import { join } from 'node:path';
+import { writeFileSync } from 'node:fs';
 import { isDeepStrictEqual as same } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
@@ -202,7 +203,11 @@ for (let seed = 1; seed <= cases; seed++) {
   if (diff && !seen.has(diff.kind)) {
     seen.add(diff.kind);
     const reduced = await minimize(chart, seed, diff.kind);
-    console.error(JSON.stringify({ seed, reduced, ...(await difference(reduced, seed)) }));
+    const failure = { seed, reduced, ...(await difference(reduced, seed)) };
+    console.error(JSON.stringify(failure));
+    if (process.env.G05_EVIDENCE)
+      writeFileSync(join(process.env.G05_EVIDENCE, 'seed-' + seed + '.json'),
+        JSON.stringify(failure, null, 2) + '\n');
   }
 }
 assert.equal(seen.size, 0);

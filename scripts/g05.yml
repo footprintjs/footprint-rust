@@ -1,0 +1,60 @@
+# Copy to .github/workflows/g05.yml in the private G05 snapshot.
+name: Native Rust verification
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: ${{ matrix.os }} / Rust ${{ matrix.rust }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+        rust: ['1.88.0', '1.100.1']
+        include:
+          - os: ubuntu-24.04
+            host: x86_64-unknown-linux-gnu
+          - os: windows-2025
+            host: x86_64-pc-windows-msvc
+          - os: macos-15
+            host: aarch64-apple-darwin
+    env:
+      G05_HOST: ${{ matrix.host }}
+      G05_RUST: ${{ matrix.rust }}
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+      CARGO_TERM_COLOR: never
+      CASES: '256'
+      ROUNDS: '20'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.21.0'
+          package-manager-cache: false
+      - name: Install exact native Rust toolchain
+        run: rustup toolchain install ${{ matrix.rust }} --profile minimal --component rustfmt,clippy --no-self-update
+      - name: Fetch locked Rust dependencies
+        working-directory: footprint-rs
+        run: cargo fetch --locked
+      - name: Install pinned JS comparison packages
+        working-directory: footprint-spec/runners/typescript
+        run: npm ci --ignore-scripts --no-fund --no-audit
+      - name: Verify host, build, replay, compare and stress
+        working-directory: footprint-rs
+        run: node scripts/platform.mjs
+      - name: Save test evidence and any reduced failing case
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: g05-${{ matrix.os }}-${{ matrix.rust }}
+          path: footprint-rs/target/g05/
+          if-no-files-found: warn
+          retention-days: 14

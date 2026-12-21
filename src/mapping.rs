@@ -104,8 +104,26 @@ impl Mapping {
         Ok(())
     }
 }
-/// Preserve sibling fields and append nested lists at any depth. Deep-list
-/// replacement in JS 15.3 is tracked separately as JS-02.
+/// A mapped object appends direct lists. Each object field gets one shallow
+/// merge. Anything beneath that boundary, including a list, replaces its field.
+pub(crate) fn map_object(base: &mut Value, patch: Value) {
+    let Value::Object(fields) = patch else {
+        *base = patch;
+        return;
+    };
+    if !base.is_object() {
+        *base = Value::Object(fields);
+        return;
+    }
+    for (key, value) in fields {
+        match (&mut base[&key], value) {
+            (Value::Array(a), Value::Array(b)) => a.extend(b),
+            (Value::Object(a), Value::Object(b)) => a.extend(b),
+            (target, next) => *target = next,
+        }
+    }
+}
+/// Combine outside-input metadata from the stage and invocation.
 pub(crate) fn mapped_value(base: &mut Value, patch: Value) {
     match (base, patch) {
         (Value::Array(a), Value::Array(b)) => a.extend(b),

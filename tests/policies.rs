@@ -161,7 +161,7 @@ fn dynamic_graph_and_nested_lists() -> Result<()> {
         .dynamic_subflow("nested", child, Mapping::fields(&[], &[("box", "box")]));
     let mut e = f.executor(Options::default());
     let r = e.run()?.complete()?;
-    assert_eq!(r.state["box"], json!({"a":{"b":[1,1,2],"text":"kept"}}));
+    assert_eq!(r.state["box"], json!({"a":{"b":[1,2],"text":"kept"}}));
     assert_eq!(
         e.journal
             .of_kind(EventKind::Structure)
@@ -254,5 +254,44 @@ fn retry_report_matches_decision_and_budget() -> Result<()> {
     });
     let a = BudgetAssumptions::default().retry_loop("charge", 3, Duration::from_millis(10), t);
     assert_eq!(f.estimate(&a).worst_case_ms, Some(45));
+    Ok(())
+}
+
+#[test]
+fn mapped_array_depth_is_independent_of_commit_encoding() -> Result<()> {
+    for encoding in [Encoding::Full, Encoding::Delta] {
+        for mode in [None, Some(ArrayMerge::Concat), Some(ArrayMerge::Replace)] {
+            let mut mapping = Mapping::default().output(|_, _| {
+                Ok(State::from_iter([
+                    ("top".into(), json!([2])),
+                    (
+                        "box".into(),
+                        json!({"a":[2],"inner":{"a":[2],"deep":{"a":[2]}}}),
+                    ),
+                ]))
+            });
+            if let Some(policy) = mode {
+                mapping = mapping.arrays(policy);
+            }
+            let f=Flow::new().stage("seed",|s|{
+                s.set("top",json!([1]))?;
+                s.set("box",json!({"a":[1],"kept":1,"inner":{"a":[1],"kept":2,"deep":{"a":[1],"lost":3}}}))
+            }).subflow_with("child",Flow::new().stage("work",|s|s.set("ok",true)),mapping);
+            let run = f.run_with(Options::default().encoding(encoding))?;
+            assert_eq!(
+                run.state["top"],
+                if mode == Some(ArrayMerge::Replace) {
+                    json!([2])
+                } else {
+                    json!([1, 2])
+                }
+            );
+            assert_eq!(
+                run.state["box"],
+                json!({"a":[1,2],"kept":1,"inner":{"a":[2],"kept":2,"deep":{"a":[2]}}})
+            );
+            assert_eq!(run.record.replay()?, run.state);
+        }
+    }
     Ok(())
 }

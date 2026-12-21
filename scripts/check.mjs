@@ -26,7 +26,7 @@ for (const extra of [[], ['--release']]) {
   assert.ok(counts.length);
   assert.ok(counts.every(([, , ...rest]) => rest.every((x) => Number(x) === 0)));
   const total = counts.reduce((n, m) => n + Number(m[1]), 0);
-  assert.ok(total >= 110, 'Rust test inventory shrank');
+  assert.ok(total >= 118, 'Rust test inventory shrank');
   console.log('PASS', total, 'Rust checks', extra.length ? 'release' : 'debug');
 }
 const upstream = run(process.execPath, ['--test', '--test-reporter=tap', '*.test.mjs'], runner);

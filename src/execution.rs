@@ -53,7 +53,7 @@ pub struct Checkpoint {
     operations: std::collections::BTreeSet<String>,
     pub(crate) chart: Value,
     #[serde(default)]
-    pub(crate) answers: Vec<Value>,
+    pub(crate) answers: Vec<crate::questions::Answered>,
     pub(crate) frames: VecDeque<Frame>,
 }
 impl Checkpoint {
@@ -73,7 +73,8 @@ impl Checkpoint {
         }))
     }
     pub fn verify(&self) -> Result<()> {
-        if self.version != 1
+        // Before v2 a previously supplied answer had no question identity.
+        if !(self.version == 2 || self.version == 1 && self.answers.is_empty())
             || self.revision.is_empty()
             || self.integrity != self.checksum()?.to_string()
             || self.frames.is_empty()
@@ -224,8 +225,8 @@ pub(crate) struct Machine {
     pub visits: BTreeMap<String, usize>,
     pub paused: Option<Checkpoint>,
     pub frames: VecDeque<Frame>,
-    pub answer: Option<Value>,
-    pub answers: Vec<Value>,
+    pub answer: Option<crate::questions::Answered>,
+    pub answers: Vec<crate::questions::Answered>,
     pub current: String,
     // The coordinator assigns occurrence IDs before dispatching any workers.
     control: Option<(String, &'static str, usize)>,
@@ -300,7 +301,7 @@ impl Machine {
     }
     pub fn pause(&mut self, id: String, data: Value) {
         self.paused = Some(Checkpoint {
-            version: 1,
+            version: 2,
             integrity: String::new(),
             nonce: crate::sinks::identity(),
             revision: self.root.options.revision.clone(),
@@ -456,7 +457,10 @@ pub(crate) fn drive_with(
             }
             machine.visits = p.visit_counts;
             machine.frames = p.frames;
-            machine.answer = Some(answer);
+            machine.answer = Some(crate::questions::Answered {
+                question: p.pause_data,
+                answer,
+            });
             machine.answers = p.answers;
         }
         if let Some(active) = &machine.root.log {

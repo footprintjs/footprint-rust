@@ -11,7 +11,7 @@ pub struct Scope<'a> {
     pub(crate) ctx: Context,
     pub(crate) reads: Vec<String>,
     sources: usize,
-    pub(crate) answers: std::collections::VecDeque<Value>,
+    pub(crate) answers: Option<Box<crate::questions::Answers>>,
     calls: usize,
     pub(crate) read_attempts: Vec<String>,
     hidden: Vec<String>,
@@ -26,6 +26,8 @@ pub(crate) struct Pending {
     pub bundle: Option<Bundle>,
     pub stop: bool,
     pub question: Option<Value>,
+    #[serde(skip)]
+    pub prior: Vec<crate::questions::Answered>,
     pub children: Vec<(String, crate::Run)>,
 }
 
@@ -154,7 +156,7 @@ impl<'a> Scope<'a> {
                 return Ok(());
             }
             let mut old = self.get(key).cloned().unwrap_or(Value::Null);
-            crate::mapping::mapped_value(&mut old, value);
+            crate::mapping::map_object(&mut old, value);
             return self.set(key, old);
         }
         self.set(key, value)
@@ -227,13 +229,20 @@ impl<'a> Scope<'a> {
         }
         result
     }
-    /// Use with `?` inside a sequential stage. On resume the body re-enters
+    /// Match the current question by string `id` or JSON payload. Use a stable
+    /// ID for questions whose text can change. On resume the body re-enters
     /// from the beginning, so code preceding the question must be idempotent.
     pub fn interrupt(&mut self, question: impl Into<Value>) -> Result<Value> {
-        if let Some(answer) = self.answers.pop_front() {
+        let question = question.into();
+        if let Some(answers) = self.answers.as_mut()
+            && let Some(answer) = answers.take(&question)
+        {
             return Ok(answer);
         }
-        self.pending.question.get_or_insert_with(|| question.into());
+        if let Some(answers) = self.answers.take() {
+            self.pending.prior = answers.retained();
+        }
+        self.pending.question.get_or_insert(question);
         Err(Error("interrupted stage".into()))
     }
     pub fn break_flow(&mut self, reason: &str) {

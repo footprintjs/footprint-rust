@@ -177,7 +177,7 @@ impl Stage {
         base: &State,
         parent: Option<&State>,
         mut ctx: Context,
-        answers: &[Value],
+        answers: &[crate::questions::Answered],
     ) -> (Result<()>, Pending) {
         let start = (!ctx.options.observers.is_empty()).then(std::time::Instant::now);
         if start.is_some() {
@@ -215,9 +215,12 @@ impl Stage {
         let mut pending = Pending::default();
         let result = ctx.attempts("stage", &self.id, &self.retry, |attempt| {
             let mut scope = Scope::new(base, parent, attempt.clone());
-            scope.answers.extend(answers.iter().cloned());
+            scope.answers = crate::questions::Answers::start(answers);
             let result = (self.body)(&mut scope);
-            let unused = !scope.answers.is_empty();
+            let unused = scope
+                .answers
+                .as_ref()
+                .is_some_and(|answers| answers.unused());
             pending = scope.finish();
             if let Err(e) = attempt.check() {
                 pending = Pending::default();
@@ -735,6 +738,9 @@ impl Flow {
                     result?;
                     let stop = pending.stop;
                     let question = pending.question.take();
+                    if question.is_some() {
+                        m.answers = std::mem::take(&mut pending.prior);
+                    }
                     run.commit(&ctx, pending)?;
                     if let Some(data) = question {
                         ctx.emit(crate::EventKind::Pause, Value::Null);
@@ -782,6 +788,9 @@ impl Flow {
                     result?;
                     let stop = pending.stop;
                     let question = pending.question.take();
+                    if question.is_some() {
+                        m.answers = std::mem::take(&mut pending.prior);
+                    }
                     run.commit(&ctx, pending)?;
                     if let Some(data) = question {
                         ctx.emit(crate::EventKind::Pause, Value::Null);
@@ -874,7 +883,7 @@ impl Flow {
                             .take()
                             .ok_or_else(|| Error("missing resume input".into()))?;
                         ctx.emit(crate::EventKind::Resume, Value::Null);
-                        run.invoke(&ctx, |s| continue_with(s, &answer))?;
+                        run.invoke(&ctx, |s| continue_with(s, &answer.answer))?;
                     } else if let Some(data) = run.invoke(&ctx, ask)? {
                         ctx.emit(crate::EventKind::Pause, Value::Null);
                         m.pause(format!("{prefix}{id}"), data);

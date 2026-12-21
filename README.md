@@ -112,6 +112,10 @@ fn main() -> Result<()> {
   after a restart and keep a stable ID when the bytes must remain retrievable.
 - `pausable` separates the initial work from the resume handler.
   `Scope::interrupt(...)?` re-enters the waiting stage from the beginning.
+  On re-entry, the waiting question gets the new answer. Earlier questions
+  can retrieve their own answers until the new answer is taken. The next
+  question then pauses. Use a stable string `id` in the question object when
+  prompts repeat or change. A named prompt cannot take another prompt's answer.
   A fork or selector offers waiting branches in declaration order.
   Keep the work preceding an interrupt idempotent.
 - `fork` and `select` propagate a branch error by default. All started workers
@@ -133,13 +137,17 @@ sink propagates errors. For the JS default reporting policy wrap it with
 
 A `Mapping` can use field pairs or host callbacks. Field pairs are
 `(destination, source)`. Arrays concatenate by default. Select
-`ArrayMerge::Replace` for top-level replacement. `Mapping::settled()`
+`ArrayMerge::Replace` for top-level replacement. A direct list field of a mapped
+object always appends. A deeper list replaces the old list. An object one
+level below the returned object gets a shallow merge. `Mapping::settled()`
 requires a recorded parent change before continuation. `dynamic_subflow`
 resolves a native child graph at runtime. A branch can call `Scope::mount`
 to run a child synchronously. Use a sequential mount for a pausable child.
 `parallel_for_each` caps admitted items. `Options::max_concurrency` bounds
 workers per fan-out. Nested fan-outs have their own worker sets.
 
+Rust checkpoint version 2 stores question and answer pairs. A version 1
+checkpoint is accepted only if it has no earlier positional answers.
 Set `Options::revision` to your application’s implementation version and
 change it when callback behavior changes. Restore checkpoints with the same
 input, policies and limits. Provide resources, environment, observers and

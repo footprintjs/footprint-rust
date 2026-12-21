@@ -57,7 +57,7 @@ fn unmapped_changes_rejected() -> Result<()> {
         panic!()
     };
     for (k, v) in [
-        ("version", json!(2)),
+        ("version", json!(3)),
         ("executionCount", json!(9)),
         ("answers", json!([4])),
         ("visitCounts", json!({})),
@@ -333,5 +333,164 @@ fn failed_mapper_cannot_settle_or_release_successor() -> Result<()> {
         assert_eq!(r.record.commit_log.len(), 1);
         assert!(!r.state.contains_key("partial"));
     }
+    Ok(())
+}
+
+fn replay_answers(flow: &Flow, replies: &[Value]) -> Result<(Vec<Value>, Run)> {
+    let mut outcome = flow.start(Options::default())?;
+    let mut prompts = Vec::new();
+    for reply in replies {
+        let Outcome::Paused(checkpoint) = outcome else {
+            panic!("completed before question {}", prompts.len())
+        };
+        prompts.push(checkpoint.pause_data.clone());
+        let saved = Checkpoint::load(&checkpoint.save()?)?;
+        outcome = flow.resume(saved, reply.clone(), Options::default())?;
+    }
+    let run = outcome.complete()?;
+    assert_eq!(run.record.replay()?, run.state);
+    Ok((prompts, run))
+}
+#[test]
+fn skips_a_question_already_settled_in_state() -> Result<()> {
+    let flow = Flow::new().stage("both", |s| {
+        if !s.contains("name") {
+            let name = s.interrupt(json!({"reason":"Name?"}))?;
+            s.set("name", name)?;
+        }
+        let city = s.interrupt(json!({"reason":"City?"}))?;
+        s.set("city", city)
+    });
+    for name in [json!("Ada"), Value::Null] {
+        let (prompts, run) = replay_answers(&flow, &[name.clone(), json!("Pune")])?;
+        assert_eq!(
+            prompts,
+            [json!({"reason":"Name?"}), json!({"reason":"City?"})]
+        );
+        assert_eq!(json!(run.state), json!({"name":name,"city":"Pune"}));
+    }
+    Ok(())
+}
+#[test]
+fn one_question_in_a_loop_over_state_uses_each_answer_once() -> Result<()> {
+    let flow = Flow::new().stage("collect", |s| {
+        if !s.contains("items") {
+            s.set("items", json!([]))?;
+        }
+        while s.read("items")?.as_array().unwrap().len() < 3 {
+            let next = s.interrupt(json!({"reason":"Next?"}))?;
+            s.append("items", vec![next])?;
+        }
+        Ok(())
+    });
+    let (prompts, run) = replay_answers(&flow, &[json!(1), Value::Null, json!(3)])?;
+    assert_eq!(prompts, vec![json!({"reason":"Next?"}); 3]);
+    assert_eq!(run.state["items"], json!([1, null, 3]));
+    Ok(())
+}
+#[test]
+fn a_new_answer_stops_replay_even_if_the_next_question_is_familiar() -> Result<()> {
+    let flow = Flow::new().stage("collect", |s| {
+        if !s.contains("items") {
+            s.set("items", json!([]))?;
+        }
+        loop {
+            let i = s.read("items")?.as_array().unwrap().len();
+            if i == 4 {
+                break;
+            }
+            let next = s.interrupt(["a", "b"][i % 2])?;
+            s.append("items", vec![next])?;
+        }
+        Ok(())
+    });
+    let (prompts, run) = replay_answers(&flow, &[json!(1), json!(2), json!(3), json!(4)])?;
+    assert_eq!(prompts, ["a", "b", "a", "b"]);
+    assert_eq!(run.state["items"], json!([1, 2, 3, 4]));
+    Ok(())
+}
+#[test]
+fn an_id_never_takes_another_questions_answer() -> Result<()> {
+    for named in [true, false] {
+        let passes = AtomicUsize::new(0);
+        let flow = Flow::new().stage("ask", move |s| {
+            let pass = passes.fetch_add(1, Ordering::SeqCst);
+            let b = if named {
+                json!({"id":"b","reason":"Confirm?"})
+            } else {
+                json!({"reason":"Confirm?"})
+            };
+            if pass == 1 {
+                s.interrupt(b.clone())?;
+                panic!("wrong question took A");
+            }
+            let a = s.interrupt(
+                json!({"id":"a","reason":if pass==0 {"Confirm?"} else {"New wording"}}),
+            )?;
+            s.set("a", a)?;
+            let b = s.interrupt(b)?;
+            s.set("b", b)
+        });
+        let (prompts, run) = replay_answers(&flow, &[json!("alpha"), json!("beta")])?;
+        assert_eq!(prompts[0]["id"], "a");
+        assert_eq!(prompts[1].get("id").is_some(), named);
+        assert_eq!(json!(run.state), json!({"a":"alpha","b":"beta"}));
+    }
+    Ok(())
+}
+#[test]
+fn retry_restarts_the_pass_with_unmodified_answers() -> Result<()> {
+    let count = AtomicUsize::new(0);
+    let flow = Flow::new().then(
+        Stage::new("ask", move |s| {
+            let mut first = s.interrupt(json!({"id":"a","reason":"Confirm?"}))?;
+            assert_eq!(first["n"], 1);
+            first["n"] = json!(99);
+            let second = s.interrupt(json!({"id":"b","reason":"Confirm?"}))?;
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(Error("retry".into()));
+            }
+            s.set("result", second)
+        })
+        .retry(Retry::new(2)),
+    );
+    let (prompts, run) = replay_answers(&flow, &[json!({"n":1}), json!(false)])?;
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(run.state["result"], false);
+    Ok(())
+}
+#[test]
+fn changing_anonymous_prompt_does_not_retain_ambiguous_answer() -> Result<()> {
+    let passes = AtomicUsize::new(0);
+    let flow = Flow::new().stage("ask", move |s| {
+        let pass = passes.fetch_add(1, Ordering::SeqCst);
+        let value = s.interrupt(["A", "B", "A"][pass])?;
+        s.set("latest", value)?;
+        if pass == 1 {
+            s.interrupt("C")?;
+        }
+        Ok(())
+    });
+    let (prompts, run) = replay_answers(&flow, &[json!("first"), json!("second")])?;
+    assert_eq!(prompts, ["A", "C"]);
+    assert_eq!(run.state["latest"], "second");
+    Ok(())
+}
+#[test]
+fn equal_payloads_match_across_json_number_spelling_and_field_order() -> Result<()> {
+    let passes = AtomicUsize::new(0);
+    let flow = Flow::new().stage("ask", move |s| {
+        let pass = passes.fetch_add(1, Ordering::SeqCst);
+        let q = if pass < 2 {
+            json!({"a":[1],"b":"second"})
+        } else {
+            json!({"b":"second","a":[1.0]})
+        };
+        let first = s.interrupt(q)?;
+        let second = s.interrupt("done")?;
+        s.set("pair", json!([first, second]))
+    });
+    let (_, run) = replay_answers(&flow, &[json!(4), json!(7)])?;
+    assert_eq!(run.state["pair"], json!([4, 7]));
     Ok(())
 }

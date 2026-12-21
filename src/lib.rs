@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod mapping;
+mod questions;
 pub use mapping::{ArrayMerge, Mapping};
 mod policy;
 pub use policy::{Capture, Encoding, Protection, Retention};

@@ -103,6 +103,7 @@ impl Run {
         for (name, ctx, result, mut pending) in completed {
             m.root.check()?;
             if let Some(question) = pending.question.take() {
+                m.answers = std::mem::take(&mut pending.prior);
                 ctx.emit(crate::EventKind::Pause, Value::Null);
                 pending_waits.push(crate::execution::BranchWait {
                     name: name.clone(),

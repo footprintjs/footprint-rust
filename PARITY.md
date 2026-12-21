@@ -2,7 +2,21 @@
 
 [Crate guide](README.md) · [63-task evidence](../footprint-rust-parity/coverage.md) · [FootPrintJS findings](../footprint-rust-parity/footprintjs-findings.md) · [Stop-signal plan](FORK-STOP.md)
 
-**Tested locally.** Rust `4087a77` (crate 0.2.0, unpublished), shared cases `5d53643`, FootPrintJS 15.3.0 and Foottrace 4.2.0. macOS 26.7.3 arm64, Rust 1.100.1 and Node 24.21.0. Runtime dependencies are Serde and serde_json. The allocation probe uses a development dependency. Node runs the optional reference comparisons.
+**Tested versions.** Rust `7d9b385` (crate 0.2.0, unpublished), shared cases `5d53643`, FootPrintJS 15.3.0, Foottrace 4.2.0 and Node 24.21.0. The runtime uses Serde and serde_json. The allocation probe uses a development dependency. Node runs the optional reference comparisons.
+
+## G05 native matrix
+
+**All six native jobs passed.** [Private workflow run](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50928422227) at snapshot [1c060c7](https://github.com/footprintjs/footprint-rs-g05/commit/1c060c71fce97af5eefd167ae747004776e5506e). Each link below opens a job log. The [saved verification summary](../footprint-rust-parity/g05-results.json) records the exact source revisions, job identifiers and common test results.
+
+| Runner OS | Native Rust host | Rust 1.88.0 | Rust 1.100.1 |
+| --- | --- | --- | --- |
+| Ubuntu 24.04.5 LTS | `x86_64-unknown-linux-gnu` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50928422227/job/157214330657) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50928422227/job/157214330045) |
+| Microsoft Windows Server 2025 10.0.26100 Datacenter | `x86_64-pc-windows-msvc` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50928422227/job/157214330634) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50928422227/job/157214330629) |
+| macOS 15.8.3 24H241 | `aarch64-apple-darwin` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50928422227/job/157214330508) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50928422227/job/157214330656) |
+
+Both versions also passed on a local Apple Silicon Mac running macOS 26.7.3. Local negative controls rejected a deliberately incorrect host and compiler version. Rust 1.88 is the declared minimum. The matrix tests two exact releases. Other targets and intermediate releases remain unverified.
+
+The [workflow](scripts/g05.yml) runs in a dedicated private repository on pushes to its main branch or manual dispatch. It checks a source-only snapshot, with no automatic sync from the development repositories. Its jobs install the locked dependencies, verify the native host and toolchain, then run the checks below with 256 generated cases and 20 stress rounds. Logs, the result summary and any reduced failing cases are retained as job artifacts for 14 days.
 
 ## What ran
 
@@ -19,7 +33,7 @@
 | [Stress](scripts/stress.mjs) | 20 consecutive rounds across recovery, edges, observability and storage. A hang or failure stops the run. |
 | [Independent JS probe](../footprint-rust-parity/reproduce.mjs) | Exit 1 on the pinned build. JS-01 and JS-03 reproduced. All six JS-02 modes passed. JS-04 is reported for clarification. |
 
-Counts overlap. The test gate checks the named supported cases and expected differences. A green run cannot establish full equivalence. The [task ledger](../footprint-rust-parity/coverage.md) lists 17 verified tasks, 44 native implementations or host decisions, and two partial tasks. B05 awaits the merged fork change. G05 needs execution on additional platforms and toolchains.
+Counts overlap. The test gate checks the named supported cases and expected differences. A green run cannot establish full equivalence. The [task ledger](../footprint-rust-parity/coverage.md) lists 18 verified tasks, 44 native implementations or host decisions, and one partial task. B05 awaits the merged fork change. The standalone JS defect probe and Swift check are separate from the matrix.
 
 ## Running locally
 
@@ -28,11 +42,11 @@ Install a Rust toolchain with edition 2024, rustfmt and Clippy. Use Node 22 or n
 ```sh
 cargo fetch --locked
 npm --prefix "${FOOTPRINT_SPEC:-../footprint-spec}/runners/typescript" ci --ignore-scripts
-node scripts/check.mjs
-node scripts/stress.mjs
-CASES=256 node scripts/generated.mjs
+CASES=256 ROUNDS=20 node scripts/platform.mjs
 cargo run --release --locked --example inspection
 ```
+
+For Windows PowerShell, set `$env:CASES = "256"` and `$env:ROUNDS = "20"` before running `node scripts/platform.mjs`. The runner writes logs and `result.json` under `target/g05` unless `G05_EVIDENCE` is set. Use `npm --prefix ../footprint-spec/runners/typescript ci --ignore-scripts` for the default sibling layout.
 
 For Rust-only checks, run `cargo test --locked` and `cargo test --locked --release`. The [standalone reference probe](../footprint-rust-parity/reproduce.mjs) is deliberately outside the green gate. Its exit status tells whether the JS defects remain.
 
@@ -62,6 +76,8 @@ Leave the reference lock and fixtures pinned for comparisons. For a newer npm re
 - **Privacy.** Mask paths, aliases and derived values before exporting a recorded view. A raw callback, checkpoint or live state can contain private data. Arbitrary aliases or free text require explicit handling. For exported values use JSON-safe numbers and stable references to application-owned objects.
 
 ## Local measurements
+
+The measurements below are from the earlier local Rust build `4087a77` on macOS 26.7.3 arm64 with Rust 1.100.1. The hosted jobs verify correctness only.
 
 [Both implementations](scripts/measure.mjs) seed the integers 0 through 511, append 512 and sum to 131328. The [Rust driver](examples/measure.rs) checks the same result. Each mode runs in its own process with 50 warm-ups and 500 measured executions. Times exclude final record serialization. JS includes executor construction. These are measurements of these two applications on one machine. Runtime initialization, implementation choices, background load and different record metadata limit generalization.
 

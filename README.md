@@ -200,8 +200,9 @@ value. The Rust writer always emits an explicit delete.
 
 ## Build and verify
 
-Use a recent stable Rust toolchain supporting edition 2024. This revision was
-tested with Rust 1.100.1. Keep `footprint-spec` as a sibling or set
+Rust 1.88 or later is required. The [native matrix](PARITY.md#g05-native-matrix)
+passed with Rust 1.88.0 and 1.100.1 on Linux x86-64, Windows x86-64 MSVC
+and macOS arm64. Keep `footprint-spec` as a sibling or set
 `FOOTPRINT_SPEC` to its absolute path. All nine shared fixtures stay there.
 
 ```sh

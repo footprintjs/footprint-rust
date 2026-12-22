@@ -579,6 +579,24 @@ pub(crate) fn merge_fields(target: &mut Value, patch: &Value) -> Result<()> {
 }
 
 impl Pending {
+    // In fail-fast mode a sibling may stop us before the next stage. Without
+    // a record, carry forward just this commit's edits, never the whole state.
+    pub(crate) fn mirror_unrecorded(&self, ctx: &Context) -> Result<()> {
+        if self.bundle.is_none()
+            && !self.changes.is_empty()
+            && let Some(slot) = &ctx.progress
+        {
+            ctx.publish(|| {
+                let mut progress = slot.lock().unwrap();
+                if let Some(item) = &mut progress.item {
+                    self.clone().apply(&mut item.state);
+                    progress.pending = None;
+                }
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn apply(self, state: &mut State) -> Option<Bundle> {
         for (key, change) in self.changes {
             if let Some(value) = change {

@@ -312,3 +312,44 @@ fn nested_batch_bookkeeping_keeps_the_outer_items_state() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn changes_and_deletes_survive_the_next_stage_resetting_pending_writes() {
+    for recording in [true, false] {
+        let f = Flow::new()
+            .stage("load", |s| s.set("xs", json!([7, 8])))
+            .parallel_for_each("rows", "xs", "out", 2, FailurePolicy::FailFast, |_, i| {
+                if i == 1 {
+                    return Ok(Flow::new().stage("fail", |_| Err(Error("stop".into()))));
+                }
+                Ok(Flow::new()
+                    .stage("seed", |s| {
+                        s.set("old", true)?;
+                        s.set("retained", 5)?;
+                        s.set("list", json!([1]))?;
+                        s.set("box", json!({"a":1}))
+                    })
+                    .stage("edit", |s| {
+                        s.delete("old")?;
+                        s.append("list", vec![json!(2)])?;
+                        s.merge("box", json!({"b":2}))?;
+                        s.set("new", true)
+                    })
+                    .stage("ask", |s| s.interrupt("wait").map(|_| ())))
+            });
+        let mut e = f.executor(Options {
+            recording,
+            max_concurrency: 1,
+            ..Options::default()
+        });
+        assert_eq!(e.run().unwrap_err().0, "stop");
+        let row = &e.snapshot().unwrap().children["rows~0"];
+        assert_eq!(
+            json!(row.state),
+            json!({"item":7,"index":0,"retained":5,"list":[1,2],"box":{"a":1,"b":2},"new":true})
+        );
+        if recording {
+            assert_eq!(row.state, row.record.replay().unwrap());
+        }
+    }
+}

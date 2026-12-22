@@ -628,6 +628,7 @@ impl Run {
         for (id, r) in pending.children.drain(..) {
             self.attach_child(ctx, &id, r)?
         }
+        pending.mirror_unrecorded(ctx)?;
         if let Some(bundle) = pending.apply(&mut self.state) {
             if !ctx.options.observers.is_empty() {
                 ctx.emit(
@@ -636,8 +637,6 @@ impl Run {
                 )
             }
             self.save_bundle(ctx, bundle)?
-        } else {
-            self.save_unrecorded(ctx)?;
         }
         Ok(())
     }

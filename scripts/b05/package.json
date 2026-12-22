@@ -1,0 +1,8 @@
+{
+  "name": "b05-reference",
+  "private": true,
+  "dependencies": {
+    "footprintjs": "15.4.0",
+    "foottrace": "4.2.0"
+  }
+}

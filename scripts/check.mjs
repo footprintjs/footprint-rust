@@ -26,13 +26,14 @@ for (const extra of [[], ['--release']]) {
   assert.ok(counts.length);
   assert.ok(counts.every(([, , ...rest]) => rest.every((x) => Number(x) === 0)));
   const total = counts.reduce((n, m) => n + Number(m[1]), 0);
-  assert.ok(total >= 118, 'Rust test inventory shrank');
+  assert.ok(total >= 126, 'Rust test inventory shrank');
   console.log('PASS', total, 'Rust checks', extra.length ? 'release' : 'debug');
 }
 const upstream = run(process.execPath, ['--test', '--test-reporter=tap', '*.test.mjs'], runner);
 assert.match(upstream, /# pass 13\b/);
 assert.match(upstream, /# skipped 0\b/);
 for (const [name, pattern] of [
+  ['b05/check', /PASS B05 FootPrintJS 15\.4\.0/],
   ['verify', /9\/9 Rust/],
   ['parity', /23\/23 live/],
   ['scenarios', /11 scenarios, 1 documented/],

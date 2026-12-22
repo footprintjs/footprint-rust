@@ -34,6 +34,7 @@ mod parallel;
 mod rules;
 mod runtime;
 mod scope;
+mod stop;
 pub use delivery::{Delivery, Flush, OnError, SinkStats};
 mod storage;
 pub use storage::{Address, IndexedSink, StoredLog, StoredRecord};

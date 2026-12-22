@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 pub enum FailureKind {
     Application,
     Cancelled,
+    /// A sibling failed in this fan-out. The run-wide token was not cancelled.
+    BranchStopped,
     Deadline,
     Throttled,
     UnknownEffect,

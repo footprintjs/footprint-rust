@@ -141,6 +141,7 @@ impl Scope<'_> {
     /// Only mapped state crosses the boundary. For pausable child graphs use
     /// Flow::subflow_with so the enclosing cursor can be restored.
     pub fn mount(&mut self, id: &str, flow: &crate::Flow, mapping: &Mapping) -> Result<()> {
+        self.ctx.check()?;
         check_name(id)?;
         mapping.validate()?;
         flow.validate()?;
@@ -183,6 +184,7 @@ impl Scope<'_> {
             log.close(if result.is_ok() { "ok" } else { "failed" })?
         }
         result?;
+        self.ctx.check()?;
         mapping.apply(id, &child.state, self)?;
         if mapping.require_commit
             && self
@@ -196,6 +198,6 @@ impl Scope<'_> {
         self.pending
             .children
             .push((format!("{}:{id}", self.ctx.id), child));
-        Ok(())
+        self.checkpoint()
     }
 }

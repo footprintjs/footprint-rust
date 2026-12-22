@@ -1,8 +1,12 @@
+use crate::stop::{Slot, dispatch};
 use crate::{
     Error, FailurePolicy, Flow, Phase, Result, Run, Scope, Stage, State, execution::Machine,
 };
 use serde_json::{Value, json};
-use std::{sync::mpsc, thread};
+use std::{
+    sync::{Arc, mpsc},
+    thread,
+};
 
 // Workers borrow a read-only view. The receiver observes actual completion order.
 // Always join every handle, including after a panic, before releasing the parent.
@@ -64,44 +68,71 @@ impl Run {
             );
         }
 
-        let parent = &self.state;
-        let empty = State::new();
-        let runs = parent
-            .get("runs")
-            .map(|v| {
-                v.as_object()
-                    .ok_or_else(|| Error("runs must be an object".into()))
-            })
-            .transpose()?;
-        let jobs = branches
+        if self.state.get("runs").is_some_and(|runs| !runs.is_object()) {
+            return Err(Error("runs must be an object".into()));
+        }
+        let mut active = std::collections::BTreeMap::new();
+        let mut jobs = vec![];
+        for stage in branches
             .into_iter()
             .filter(|s| reenter.as_ref().is_none_or(|w| w.name == s.id))
-            .map(|s| Ok((s, m.next(prefix, &s.id)?)))
-            .collect::<Result<Vec<_>>>()?;
-        if reenter.is_some() && jobs.len() != 1 {
-            return Err(Error("waiting branch not found".into()));
-        }
-        let prior = &m.answers;
-        let completed = parallel(m.root.options.max_concurrency, jobs, |(stage, ctx)| {
-            if reenter.is_some() {
-                ctx.emit(crate::EventKind::Resume, Value::Null)
-            }
+        {
+            let ctx = m.next(prefix, &stage.id)?;
             let key = if ctx.options.qualify_branches {
                 format!("{prefix}{}", stage.id)
             } else {
                 stage.id.clone()
             };
-            let local = runs
-                .and_then(|r| r.get(&key))
-                .and_then(Value::as_object)
-                .unwrap_or(&empty);
-            let (result, pending) = stage.prepare(local, Some(parent), ctx.clone(), prior);
-            (&stage.id, ctx, result, pending)
-        })?;
+            let slot = (policy == FailurePolicy::FailFast).then(Slot::default);
+            if let Some(slot) = &slot {
+                active.insert(
+                    ctx.id.clone(),
+                    (stage.id.clone(), key.clone(), ctx.clone(), slot.clone()),
+                );
+            }
+            jobs.push((stage.clone(), key, ctx, slot));
+        }
+        if reenter.is_some() && jobs.len() != 1 {
+            return Err(Error("waiting branch not found".into()));
+        }
+        let prior = m.answers.clone();
+        // Return ownership directly on the normal path. Only a worker
+        // retaining a reference past dispatch can require a copy.
+        let parent = Arc::new(std::mem::take(&mut self.state));
+        let inputs = parent.clone();
+        let completed = dispatch(
+            &m.root,
+            policy,
+            jobs,
+            move |(stage, key, ctx, slot), branch| {
+                let mut worker = ctx.clone();
+                worker.enter_branch(branch);
+                worker.progress = slot;
+                if reenter.is_some() {
+                    worker.emit(crate::EventKind::Resume, Value::Null)
+                }
+                let empty = State::new();
+                let local = inputs
+                    .get("runs")
+                    .and_then(|r| r.get(&key))
+                    .and_then(Value::as_object)
+                    .unwrap_or(&empty);
+                let (result, pending) = stage.prepare(local, Some(&inputs), worker, &prior);
+                let failed = result.is_err().then(|| stage.display_path(&ctx));
+                ((stage.id, ctx, result, pending), failed)
+            },
+        );
+        self.state = Arc::unwrap_or_clone(parent);
+        let completed = completed?;
+        let failed = policy == FailurePolicy::FailFast && completed.iter().any(|t| t.2.is_err());
         let mut pending_waits = Vec::new();
         let mut first_failure = None;
         for (name, ctx, result, mut pending) in completed {
             m.root.check()?;
+            if failed {
+                active.remove(&ctx.id);
+                pending.question = None;
+            }
             if let Some(question) = pending.question.take() {
                 m.answers = std::mem::take(&mut pending.prior);
                 ctx.emit(crate::EventKind::Pause, Value::Null);
@@ -125,6 +156,27 @@ impl Run {
             self.commit_branch(&key, &ctx, pending)?;
         }
         if let Some((id, error)) = first_failure {
+            for (name, key, mut ctx, slot) in active.into_values() {
+                let progress = std::mem::take(&mut *slot.lock().unwrap());
+                if let Some(stream) = progress.stream {
+                    ctx.stream_id = Some(stream);
+                    ctx.stream(crate::Stream::End);
+                }
+                if !progress.ended && progress.started {
+                    ctx.emit(
+                        crate::EventKind::StageEnd,
+                        json!({"status":"failed","reason":"branch-stopped"}),
+                    );
+                }
+                let Some(pending) = progress.pending else {
+                    continue;
+                };
+                ctx.emit(
+                    crate::EventKind::BranchError,
+                    json!({"branch":name,"reason":"branch-stopped","failed":id}),
+                );
+                self.commit_branch(&key, &ctx, pending)?;
+            }
             m.current = id;
             return Err(error);
         }
@@ -182,6 +234,7 @@ impl Run {
             flow.validate()?;
         }
         let mut prepared = vec![];
+        let mut active = std::collections::BTreeMap::new();
         for (i, (name, flow, item)) in jobs.into_iter().enumerate() {
             let ctx = m.next(prefix, &name)?;
             let mut child = Run::default();
@@ -201,6 +254,14 @@ impl Run {
                 child.record.commit_log.push(bundle)
             }
             child_context.bind(&flow, child.state.clone())?;
+            if policy == FailurePolicy::FailFast {
+                let slot = Slot::default();
+                child_context.progress = Some(slot.clone());
+                if let Some(log) = &mut child_context.log {
+                    log.progress = Some(slot.clone());
+                }
+                active.insert(i, (name.clone(), ctx.clone(), slot));
+            }
             let mut worker = Machine::new(child_context);
             worker.count = m.count.clone();
             // A branch's mount and its first stage start together, before
@@ -210,15 +271,18 @@ impl Run {
             }
             prepared.push((i, name, flow, ctx, child, worker));
         }
-        let completed = parallel(
-            m.root.options.max_concurrency,
+        let prefix = prefix.to_owned();
+        let completed = dispatch(
+            &m.root,
+            policy,
             prepared,
-            |(i, name, flow, ctx, mut child, mut worker)| {
+            move |(i, name, flow, ctx, mut child, mut worker), branch| {
+                worker.root.enter_branch(branch);
                 let path = format!("{prefix}{name}/");
                 if let Some(log) = &worker.root.log
                     && let Err(e) = log.open(&child.record.initial_state, Some(&name))
                 {
-                    return (i, name, ctx, child, worker, Err(e));
+                    return ((i, name.clone(), ctx, child, worker, Err(e)), Some(name));
                 }
                 let result = (|| {
                     for bundle in &child.record.commit_log {
@@ -229,6 +293,11 @@ impl Run {
                         if let Some(log) = &worker.root.log {
                             log.commit(bundle)?
                         }
+                    }
+                    if let Some(slot) = &worker.root.progress {
+                        worker
+                            .root
+                            .publish(|| slot.lock().unwrap().item = Some(child.clone()))?;
                     }
                     flow.walk_child(&mut child, &mut worker, &path, depth + 1)
                 })();
@@ -244,9 +313,37 @@ impl Run {
                 } else {
                     result
                 };
-                (i, name, ctx, child, worker, result)
+                let failed = result.is_err().then(|| name.clone());
+                ((i, name, ctx, child, worker, result), failed)
             },
         )?;
+        if policy == FailurePolicy::FailFast
+            && let Some((_, _, ctx, _, worker, Err(error))) = completed.last()
+        {
+            m.current = if worker.current.is_empty() {
+                ctx.id.clone()
+            } else {
+                worker.current.clone()
+            };
+            ctx.emit(crate::EventKind::BranchError, json!({"branch":ctx.id}));
+            for (name, ctx, slot) in active.into_values() {
+                let mut saved = slot.lock().unwrap();
+                let Some(mut child) = saved.item.take() else {
+                    continue;
+                };
+                if let Some(pending) = saved.pending.take()
+                    && let Some(bundle) = pending.apply(&mut child.state)
+                {
+                    child.record.commit_log.push(bundle);
+                }
+                drop(saved);
+                child.placement = Some(ctx.id.clone());
+                self.keep_child(&name, child);
+                self.invoke(&ctx, |_| Ok(()))?;
+                self.phase(&ctx, Phase::Repeat)?;
+            }
+            return Err(error.clone());
+        }
         for (i, name, ctx, child, worker, result) in completed {
             m.root.check()?;
             if worker.paused.is_some() {
@@ -254,7 +351,6 @@ impl Run {
             }
             match result {
                 Ok(()) => values[i] = Value::Object(child.state.clone()),
-                Err(e) if policy == FailurePolicy::FailFast => return Err(e),
                 Err(_) => ctx.emit(crate::EventKind::BranchError, json!({"branch":name})),
             }
             if ctx.options.capture.handoffs {

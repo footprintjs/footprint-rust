@@ -55,7 +55,23 @@ impl<'a> Scope<'a> {
         }
     }
 
-    pub(crate) fn finish(mut self) -> Pending {
+    // Seal a copy using the ordinary delta and redaction rules. Suppress
+    // evaluation events until the stage really finishes.
+    pub(crate) fn checkpoint(&self) -> Result<()> {
+        if let Some(slot) = &self.ctx.progress {
+            let mut copy = Scope::new(self.base, self.parent, self.ctx.clone());
+            copy.pending = self.pending.clone();
+            let pending = copy.finalize(false);
+            self.ctx
+                .publish(|| slot.lock().unwrap().pending = Some(pending))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Pending {
+        self.finalize(true)
+    }
+    fn finalize(mut self, observe: bool) -> Pending {
         self.pending.stop = self.stop;
         if let Some(b) = &mut self.pending.bundle {
             // A resumed stage can reissue an earlier write. Retain only net
@@ -64,7 +80,7 @@ impl<'a> Scope<'a> {
                 let k = &row.path;
                 let new = self.pending.changes.get(k).and_then(Option::as_ref);
                 if new == self.base.get(k) {
-                    if self.ctx.options.capture.evaluations && row.verb == Verb::Set {
+                    if observe && self.ctx.options.capture.evaluations && row.verb == Verb::Set {
                         let masked = self
                             .hidden
                             .iter()
@@ -162,6 +178,7 @@ impl<'a> Scope<'a> {
         self.set(key, value)
     }
     pub fn set_redacted(&mut self, key: &str, value: impl Into<Value>) -> Result<()> {
+        self.ctx.check()?;
         self.hide(key);
         self.set(key, value)
     }
@@ -233,6 +250,7 @@ impl<'a> Scope<'a> {
     /// ID for questions whose text can change. On resume the body re-enters
     /// from the beginning, so code preceding the question must be idempotent.
     pub fn interrupt(&mut self, question: impl Into<Value>) -> Result<Value> {
+        self.ctx.check()?;
         let question = question.into();
         if let Some(answers) = self.answers.as_mut()
             && let Some(answer) = answers.take(&question)
@@ -443,6 +461,7 @@ impl<'a> Scope<'a> {
         value: Option<Value>,
         delta: Option<Value>,
     ) -> Result<()> {
+        self.ctx.check()?;
         if key.is_empty() || key.contains('\u{1f}') {
             return Err(Error("empty key or reserved path separator".into()));
         }
@@ -506,7 +525,7 @@ impl<'a> Scope<'a> {
             });
         }
         self.pending.changes.insert(key.into(), value);
-        Ok(())
+        self.checkpoint()
     }
 }
 

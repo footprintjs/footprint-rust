@@ -118,11 +118,14 @@ fn main() -> Result<()> {
   prompts repeat or change. A named prompt cannot take another prompt's answer.
   A fork or selector offers waiting branches in declaration order.
   Keep the work preceding an interrupt idempotent.
-- `fork` and `select` propagate a branch error by default. All started workers
-  finish before the caller regains control. To continue after an ordinary
-  sibling error, choose `FailurePolicy::BestEffort` explicitly. This can
-  retain partial writes from the failing sibling. Fail-fast also retains
-  admitted workers’ writes in the failure snapshot and suppresses the join.
+- `Flow::fork` and `select` default to `FailurePolicy::FailFast`. The first
+  failure stops the group, keeps earlier writes and suppresses the join.
+  The same policy is available on `parallel_for_each`. A blocked stage
+  may continue outside the run. Its next write fails with
+  `FailureKind::BranchStopped`. Poll `Context::check()` in long operations.
+  `FailurePolicy::BestEffort` lets every branch finish before joining.
+  Borrowing `Chart` callbacks stay scoped and must return before their
+  borrowed input can be released.
 - `flow.executor(options)` retains the latest failure or pause and a typed
   event journal. Use `WorkerObserver::drain` to wait for queued observations.
 
@@ -218,6 +221,7 @@ The live comparisons also need Node.js 22 or later and npm.
 ```sh
 npm --prefix "${FOOTPRINT_SPEC:-../footprint-spec}/runners/typescript" ci --ignore-scripts
 npm --prefix "${FOOTPRINT_SPEC:-../footprint-spec}/runners/typescript" test
+npm --prefix scripts/b05 ci --ignore-scripts
 cargo fetch --locked
 node scripts/check.mjs
 node scripts/stress.mjs

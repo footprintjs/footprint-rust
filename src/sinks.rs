@@ -100,6 +100,8 @@ pub(crate) fn identity() -> String {
 }
 #[derive(Clone)]
 pub(crate) struct Log {
+    pub(crate) progress: Option<crate::stop::Slot>,
+    pub(crate) branch: Option<Arc<crate::stop::Branch>>,
     sink: Arc<dyn Sink>,
     pub(crate) run_id: String,
     path: Vec<String>,
@@ -109,16 +111,20 @@ impl Log {
     pub fn new(sink: Arc<dyn Sink>) -> Self {
         Self {
             sink,
+            branch: None,
+            progress: None,
             run_id: identity(),
             path: vec![],
             count: Arc::default(),
         }
     }
-    pub fn child(&self, mount: &str) -> Self {
+    pub fn child(&self, mount: &str, progress: Option<crate::stop::Slot>) -> Self {
         let mut path = self.path.clone();
         path.push(mount.to_owned());
         Self {
             sink: self.sink.clone(),
+            branch: self.branch.clone(),
+            progress,
             run_id: self.run_id.clone(),
             path,
             count: Arc::default(),
@@ -129,15 +135,41 @@ impl Log {
         entry["address"] = json!({"logRunId":self.run_id,"drillPath":self.path});
         self.sink.write(&entry)
     }
+    fn publish(&self, f: impl FnOnce() -> Result<()>) -> Result<()> {
+        match &self.branch {
+            Some(branch) => branch.publish(f)?,
+            None => f(),
+        }
+    }
+    fn register(&self, opened: bool) {
+        // Every enclosing coordinator can seal this log. Retain only
+        // ancestor permits so no group owns a cycle back to itself.
+        let mut log = self.clone();
+        while let Some(owner) = log.branch.take() {
+            log.branch = owner.parent();
+            if opened {
+                owner.opened(&self.path, &log)
+            } else {
+                owner.closed(&self.path)
+            }
+        }
+    }
     pub fn open(&self, state: &State, sub: Option<&str>) -> Result<()> {
         let meta = if let Some(id) = sub {
             json!({"subflowId":id})
         } else {
             json!({"runId":self.run_id})
         };
-        self.write(json!({"kind":"opened","initialState":state,"meta":meta}))
+        self.publish(|| {
+            self.write(json!({"kind":"opened","initialState":state,"meta":meta}))?;
+            self.register(true);
+            Ok(())
+        })
     }
     pub fn commit(&self, b: &Bundle) -> Result<()> {
+        self.publish(|| self.append(b))
+    }
+    fn append(&self, b: &Bundle) -> Result<()> {
         let mut bundle = json!(b);
         bundle["idx"] = json!(self.count.load(Ordering::Relaxed));
         self.write(json!({"kind":"commit","bundle":bundle}))?;
@@ -145,15 +177,31 @@ impl Log {
         Ok(())
     }
     pub fn note(&self, kind: &str, data: Value) -> Result<()> {
-        self.write(json!({"kind":"note","note":kind,"data":data}))
+        self.publish(|| self.write(json!({"kind":"note","note":kind,"data":data})))
     }
     pub fn close(&self, outcome: &str) -> Result<()> {
-        self.write(
+        self.publish(|| {
+            if outcome == "failed"
+                && let Some(slot) = &self.progress
+            {
+                let bundle = slot
+                    .lock()
+                    .unwrap()
+                    .pending
+                    .as_ref()
+                    .and_then(|p| p.bundle.clone());
+                if let Some(b) = bundle {
+                    self.append(&b)?;
+                }
+            }
+            self.write(
             json!({"kind":"closed","commits":self.count.load(Ordering::Relaxed),"outcome":outcome}),
         )?;
-        if self.path.is_empty() {
-            self.sink.flush()?
-        }
-        Ok(())
+            self.register(false);
+            if self.path.is_empty() {
+                self.sink.flush()?
+            }
+            Ok(())
+        })
     }
 }

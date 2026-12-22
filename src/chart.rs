@@ -347,7 +347,12 @@ impl<'a, I: 'a, O: 'a> Chart<'a, I, O> {
                     let x = worker
                         .join()
                         .map_err(|_| Error("fork worker panicked".into()))?;
-                    Ok((x?, y?, first))
+                    if first {
+                        Ok((x?, y?, true))
+                    } else {
+                        let right = y?;
+                        Ok((x?, right, false))
+                    }
                 })?
             };
             s.machine.root.check()?;

@@ -169,38 +169,82 @@ fn detached_work_is_observable() -> Result<()> {
 #[test]
 fn failed_fork_is_settled_before_close() -> Result<()> {
     for reverse in [false, true] {
-        let gate = Arc::new(std::sync::Barrier::new(2));
-        let g = gate.clone();
+        use std::sync::{Mutex, mpsc::channel};
+        let (ready, start) = channel();
+        let (release, held) = channel();
+        let (report, late) = channel();
+        let (held, start) = (Mutex::new(held), Mutex::new(start));
+        let watchdog = Duration::from_secs(4);
+        let mut stages = vec![
+            Stage::new("a", move |s| {
+                start.lock().unwrap().recv_timeout(watchdog).unwrap();
+                s.set("partial", 1)?;
+                Err(Error("branch".into()))
+            }),
+            Stage::new("b", move |s| {
+                s.set("before", true)?;
+                s.set_redacted("secret", "sensitive")?;
+                ready.send(()).unwrap();
+                let released = held.lock().unwrap().recv_timeout(watchdog).is_ok();
+                let write = s.set("late", true);
+                s.debug("late", Value::Null);
+                let token = s.token(2);
+                let reason = s.context().branch_stop().cloned();
+                report.send((released, write, token, reason)).unwrap();
+                Err(Error("second".into()))
+            })
+            .streaming("channel")
+            .retry(Retry::new(3)),
+        ];
+        if reverse {
+            stages.reverse()
+        }
         let f = Flow::new()
-            .fork(vec![
-                Stage::new("a", move |s| {
-                    g.wait();
-                    if reverse {
-                        std::thread::sleep(Duration::from_millis(4))
-                    }
-                    s.set("partial", 1)?;
-                    Err(Error("branch".into()))
-                }),
-                Stage::new("b", move |s| {
-                    gate.wait();
-                    if !reverse {
-                        std::thread::sleep(Duration::from_millis(4))
-                    }
-                    s.set("ok", true)
-                }),
-            ])
+            .fork(stages)
             .stage("join", |_| panic!("join ran"));
         let sink = MemorySink::default();
-        let mut e = f.executor(Options::default().sink(sink.clone()));
-        assert!(e.run().is_err());
+        let stream = Arc::new(AtomicUsize::default());
+        let count = stream.clone();
+        let mut e = f.executor(
+            Options::default()
+                .sink(sink.clone())
+                .on_stream(move |_, _| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }),
+        );
+        assert_eq!(e.run().err().unwrap().0, "branch");
+        let entries = sink.entries();
+        let events = e.journal.events().len();
+        let tokens = stream.load(Ordering::Relaxed);
+        assert_eq!(tokens, 2, "each stream starts and ends once");
+        release.send(()).unwrap();
+        let (released, write, token, reason) = late.recv_timeout(watchdog).unwrap();
+        assert!(released, "run waited for held sibling");
+        assert_eq!(write.unwrap_err().kind(), FailureKind::BranchStopped);
+        assert_eq!(token.unwrap_err().kind(), FailureKind::BranchStopped);
+        assert!(reason.unwrap().0.contains("'a'"));
+        assert!(!e.options.cancel.cancelled());
+        assert!(
+            e.failure
+                .as_ref()
+                .unwrap()
+                .runtime_stage_id
+                .starts_with("a#")
+        );
         let r = e.snapshot().unwrap();
         assert_eq!(r.state["runs"]["a"]["partial"], 1);
-        assert_eq!(r.state["runs"]["b"]["ok"], true);
-        let entries = sink.entries();
+        assert_eq!(
+            r.state["runs"]["b"],
+            json!({"before":true,"secret":"sensitive"})
+        );
+        assert!(!json!(entries).to_string().contains("sensitive"));
         assert_eq!(entries.last().unwrap()["kind"], "closed");
         assert_eq!(entries.last().unwrap()["outcome"], "failed");
         assert!(StoredRecord::from_entries(&entries).complete());
-        assert_eq!(r.state, r.record.replay()?);
+        assert_eq!(r.record.replay()?["runs"]["b"]["secret"], "REDACTED");
+        assert_eq!(e.journal.events().len(), events);
+        assert_eq!(tokens, stream.load(Ordering::Relaxed));
+        assert_eq!(sink.entries(), entries);
     }
     Ok(())
 }

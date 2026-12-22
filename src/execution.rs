@@ -556,10 +556,21 @@ impl Run {
     }
     pub(crate) fn save_bundle(&mut self, ctx: &Context, bundle: crate::Bundle) -> Result<()> {
         self.record.commit_log.push(bundle);
-        if let Some(log) = &ctx.log {
-            log.commit(self.record.commit_log.last().expect("committed"))?
-        }
-        Ok(())
+        let bundle = self.record.commit_log.last().expect("committed");
+        ctx.publish(|| {
+            if let Some(log) = &ctx.log {
+                log.commit(bundle)?
+            }
+            if let Some(slot) = &ctx.progress {
+                let mut progress = slot.lock().unwrap();
+                progress.pending = None;
+                if let Some(item) = &mut progress.item {
+                    item.state.clone_from(&self.state);
+                    item.record.commit_log.push(bundle.clone());
+                }
+            }
+            Ok(())
+        })?
     }
     pub(crate) fn phase(&mut self, ctx: &Context, phase: crate::Phase) -> Result<()> {
         if ctx.options.recording {
@@ -583,6 +594,7 @@ impl Run {
         action: impl FnOnce(&mut Scope<'_>) -> Result<T>,
     ) -> Result<T> {
         let mut scope = Scope::new(&self.state, None, ctx.clone());
+        ctx.check()?;
         let result = action(&mut scope)?;
         ctx.check()?;
         let pending = scope.finish();

@@ -12,15 +12,17 @@ pub use metadata::{BudgetStep, TimeBudget, Unbounded};
 use serde_json::{Value, json};
 use std::{collections::HashSet, time::Duration};
 
+type StageBody = dyn Fn(&mut Scope<'_>) -> Result<()> + Send + Sync;
 type Handler<T> = Box<dyn Fn(&mut Scope<'_>) -> Result<T> + Send + Sync>;
 type Resume = Box<dyn Fn(&mut Scope<'_>, &Value) -> Result<()> + Send + Sync>;
 use crate::Mapping;
 pub(crate) type Factory = Box<dyn Fn(&Value, usize) -> Result<Flow> + Send + Sync>;
 
 /// One invocation owns one attempt series. Retries start from the same committed state.
+#[derive(Clone)]
 pub struct Stage {
     pub(crate) id: String,
-    body: Handler<()>,
+    body: std::sync::Arc<StageBody>,
     name: Option<String>,
     description: Option<String>,
     outside: Option<Value>,
@@ -41,7 +43,7 @@ impl Stage {
     ) -> Self {
         Self {
             id: id.into(),
-            body: Box::new(body),
+            body: std::sync::Arc::new(body),
             name: None,
             description: None,
             outside: None,
@@ -172,6 +174,11 @@ impl Stage {
         }
         Ok(())
     }
+    pub(crate) fn display_path(&self, ctx: &Context) -> String {
+        let path = ctx.id.split('#').next().unwrap_or(&self.id);
+        let prefix = path.strip_suffix(&self.id).unwrap_or_default();
+        format!("{prefix}{}", self.name.as_ref().unwrap_or(&self.id))
+    }
     pub(crate) fn prepare(
         &self,
         base: &State,
@@ -179,6 +186,13 @@ impl Stage {
         mut ctx: Context,
         answers: &[crate::questions::Answered],
     ) -> (Result<()>, Pending) {
+        if let Some(slot) = &ctx.progress {
+            let _ = ctx.publish(|| {
+                let mut saved = slot.lock().unwrap();
+                saved.started = true;
+                saved.ended = false;
+            });
+        }
         let start = (!ctx.options.observers.is_empty()).then(std::time::Instant::now);
         if start.is_some() {
             let declared = if parent.is_some() {
@@ -215,6 +229,7 @@ impl Stage {
         let mut pending = Pending::default();
         let result = ctx.attempts("stage", &self.id, &self.retry, |attempt| {
             let mut scope = Scope::new(base, parent, attempt.clone());
+            scope.checkpoint()?;
             scope.answers = crate::questions::Answers::start(answers);
             let result = (self.body)(&mut scope);
             let unused = scope
@@ -259,10 +274,15 @@ impl Stage {
             } else {
                 "failed"
             };
-            ctx.emit(
-                crate::EventKind::StageEnd,
-                json!({"status":status,"durationMicros":start.elapsed().as_micros()as u64}),
-            );
+            let _ = ctx.publish(|| {
+                if let Some(slot) = &ctx.progress {
+                    slot.lock().unwrap().ended = true;
+                }
+                ctx.emit(
+                    crate::EventKind::StageEnd,
+                    json!({"status":status,"durationMicros":start.elapsed().as_micros()as u64}),
+                );
+            });
         }
         (result, pending)
     }
@@ -994,6 +1014,7 @@ impl Flow {
                             .placement = Some(saved);
                         return Ok(());
                     }
+                    ctx.check()?;
                     mapping.apply(id, &inner.state, &mut parent)?;
                     let pending = parent.finish();
                     if ctx.options.capture.handoffs {
@@ -1030,7 +1051,20 @@ impl Flow {
                         .map(|(i, item)| Ok((format!("{id}~{i}"), build(&item, i)?, item)))
                         .collect::<Result<Vec<_>>>()?;
                     let mut fan = Run::default();
-                    let mut output = fan.fanout(m, prefix, jobs, *policy, depth)?;
+                    let mut output = match fan.fanout(m, prefix, jobs, *policy, depth) {
+                        Ok(output) => output,
+                        Err(error) => {
+                            let pending = scope.finish();
+                            run.record.commit_log.extend(fan.record.commit_log);
+                            for (name, child) in fan.children {
+                                run.keep_child(&name, child);
+                            }
+                            if *policy == FailurePolicy::FailFast && ctx.check().is_ok() {
+                                run.commit(&ctx, pending)?;
+                            }
+                            return Err(error);
+                        }
+                    };
                     if let Some(project) = self.projections.get(id) {
                         for (i, item) in output.iter_mut().enumerate() {
                             if let Some(fields) = item.as_object() {

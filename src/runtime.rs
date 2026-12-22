@@ -338,6 +338,8 @@ pub struct Attempt {
 
 #[derive(Clone)]
 pub struct Context {
+    pub(crate) branch: Option<Arc<crate::stop::Branch>>,
+    pub(crate) progress: Option<crate::stop::Slot>,
     pub(crate) paused_attempt: Arc<AtomicBool>,
     pub(crate) operations: Arc<Mutex<std::collections::BTreeSet<String>>>,
     sequence: Arc<std::sync::atomic::AtomicUsize>,
@@ -373,6 +375,8 @@ impl Context {
             )
             .min();
         let ctx = Self {
+            branch: None,
+            progress: None,
             paused_attempt: Default::default(),
             operations: Default::default(),
             sequence: Default::default(),
@@ -400,10 +404,33 @@ impl Context {
     }
     pub(crate) fn child(&self, address: &str) -> Self {
         let mut child = self.clone();
+        child.progress = self.branch.as_ref().map(|_| Default::default());
         child.depth += 1;
         child.mounted_input = Some(Arc::new(json!({})));
-        child.log = self.log.as_ref().map(|log| log.child(address));
+        child.log = self
+            .log
+            .as_ref()
+            .map(|log| log.child(address, child.progress.clone()));
         child
+    }
+    pub(crate) fn enter_branch(&mut self, branch: Option<Arc<crate::stop::Branch>>) {
+        if let Some(branch) = branch {
+            if let Some(log) = &mut self.log {
+                log.branch = Some(branch.clone());
+            }
+            self.branch = Some(branch);
+        }
+    }
+
+    pub(crate) fn publish<T>(&self, f: impl FnOnce() -> T) -> Result<T> {
+        match &self.branch {
+            Some(branch) => branch.publish(f),
+            None => Ok(f()),
+        }
+    }
+    /// The failure that stopped this branch, independent of run cancellation.
+    pub fn branch_stop(&self) -> Option<&Error> {
+        self.branch.as_ref()?.reason()
     }
     pub(crate) fn input(&self) -> &Value {
         self.mounted_input.as_deref().unwrap_or(&self.options.input)
@@ -463,6 +490,9 @@ impl Context {
                 "execution cancelled",
             ));
         }
+        if let Some(error) = self.branch_stop() {
+            return Err(error.clone());
+        }
         if self.deadline.is_some_and(|deadline| now() >= deadline) {
             return Err(Error::new(
                 crate::FailureKind::Deadline,
@@ -475,37 +505,48 @@ impl Context {
         if self.options.observers.is_empty() {
             return;
         }
-        crate::inspect::mask(&mut data, &self.hidden());
-        let ev = Event {
-            run_id: self.run_id().to_owned(),
-            sequence: self.sequence.fetch_add(1, Ordering::Relaxed),
-            runtime_stage_id: self.id.clone(),
-            kind,
-            data,
-        };
-        for o in &self.options.observers {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| o.observe(&ev)));
-        }
+        let _ = self.publish(|| {
+            crate::inspect::mask(&mut data, &self.hidden());
+            let ev = Event {
+                run_id: self.run_id().to_owned(),
+                sequence: self.sequence.fetch_add(1, Ordering::Relaxed),
+                runtime_stage_id: self.id.clone(),
+                kind,
+                data,
+            };
+            for o in &self.options.observers {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| o.observe(&ev)));
+            }
+        });
     }
     pub(crate) fn stream(&self, token: Stream) {
-        let name = self.stream_id.as_deref().unwrap_or(&self.id);
-        if let Some(f) = &self.options.stream
-            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(name, token.clone())))
-                .is_err()
-        {
-            self.emit(
-                crate::EventKind::Warning,
-                json!({"stream":name,"reason":"handler failure"}),
-            )
-        }
-        match token {
-            Stream::Start => self.emit(crate::EventKind::StreamStart, json!(name)),
-            Stream::Token(value) => self.emit(
-                crate::EventKind::StreamToken,
-                json!({"stream":name,"token":value}),
-            ),
-            Stream::End => self.emit(crate::EventKind::StreamEnd, json!(name)),
-        }
+        let _ = self.publish(|| {
+            let name = self.stream_id.as_deref().unwrap_or(&self.id);
+            if let Some(slot) = &self.progress {
+                match &token {
+                    Stream::Start => slot.lock().unwrap().stream = Some(name.to_owned()),
+                    Stream::End => slot.lock().unwrap().stream = None,
+                    Stream::Token(_) => {}
+                }
+            }
+            if let Some(f) = &self.options.stream
+                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(name, token.clone())))
+                    .is_err()
+            {
+                self.emit(
+                    crate::EventKind::Warning,
+                    json!({"stream":name,"reason":"handler failure"}),
+                )
+            }
+            match token {
+                Stream::Start => self.emit(crate::EventKind::StreamStart, json!(name)),
+                Stream::Token(value) => self.emit(
+                    crate::EventKind::StreamToken,
+                    json!({"stream":name,"token":value}),
+                ),
+                Stream::End => self.emit(crate::EventKind::StreamEnd, json!(name)),
+            }
+        });
     }
     // A synchronous closure cannot be preempted safely. Check before/after
     // each attempt and while waiting, and never accept a late commit.
@@ -636,6 +677,11 @@ impl Context {
                 return answer;
             }
 
+            if kind == "stage"
+                && let Some(slot) = &self.progress
+            {
+                self.publish(|| slot.lock().unwrap().pending = None)?;
+            }
             self.emit(
                 crate::EventKind::Retry,
                 json!({"target":target,"attempt":n,"delayMs":delay.as_millis() as u64}),

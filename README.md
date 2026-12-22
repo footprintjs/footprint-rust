@@ -179,6 +179,12 @@ time. The [restart test](scripts/items.mjs) sends the checkpoint to a new
 process for each of three approvals among 1,000 items. Run it with
 `node scripts/items.mjs` after installing the comparison dependencies.
 
+For repeated saves, keep a `Vec<u8>` and call `checkpoint.save_into(&mut buffer)?`.
+This replaces the previous bytes and reuses capacity. When the application
+already knows the answer, `flow.resume_saved(&buffer, answer, options)?`
+decodes and verifies once. Use `Checkpoint::load` to inspect the question
+first. The existing `resume` rechecks fields that callers can change.
+
 Checkpoints with suspended item batches use private version 3. The portable
 record format is unchanged. Ordinary checkpoints still use version 2 for
 question and answer pairs. A version 1

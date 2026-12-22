@@ -20,18 +20,18 @@ pub(crate) struct ItemBatch {
     pub reads: Vec<String>,
     pub policy: FailurePolicy,
     pub failed: BTreeSet<usize>,
-    waiting: BTreeMap<usize, ItemWait>,
+    pub(crate) waiting: BTreeMap<usize, ItemWait>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct ItemWait {
-    address: String,
-    shape: Value,
-    visits: BTreeMap<String, usize>,
-    stage: String,
-    question: Value,
-    answers: Vec<crate::questions::Answered>,
-    frames: VecDeque<crate::execution::Frame>,
+pub(crate) struct ItemWait {
+    pub(crate) address: String,
+    pub(crate) shape: Value,
+    pub(crate) visits: BTreeMap<String, usize>,
+    pub(crate) stage: String,
+    pub(crate) question: Value,
+    pub(crate) answers: Vec<crate::questions::Answered>,
+    pub(crate) frames: VecDeque<crate::execution::Frame>,
 }
 
 struct ItemResult {
@@ -65,8 +65,8 @@ impl ItemBatch {
         m.pause(std::mem::take(&mut active.stage), active.question.take());
         m.capture(pc, run, address);
         let paused = m.paused.as_mut().unwrap();
-        paused.frames.append(&mut active.frames);
-        paused.frames.front_mut().unwrap().items = Some(Box::new(self));
+        paused.frames_mut().append(&mut active.frames);
+        paused.frames_mut().front_mut().unwrap().items = Some(Box::new(self));
     }
 }
 
@@ -270,7 +270,13 @@ impl Run {
         if let Some(w) = waits.front() {
             m.pause(format!("{prefix}{}", w.name), w.question.clone());
             m.capture(pc, self, w.address.clone());
-            m.paused.as_mut().unwrap().frames.front_mut().unwrap().waits = waits;
+            m.paused
+                .as_mut()
+                .unwrap()
+                .frames_mut()
+                .front_mut()
+                .unwrap()
+                .waits = waits;
         }
         Ok(())
     }
@@ -309,7 +315,7 @@ impl Run {
         for (_, _, flow, _) in &jobs {
             flow.validate()?;
         }
-        let mut prepared = vec![];
+        let mut prepared = Vec::with_capacity(jobs.len());
         let mut active = std::collections::BTreeMap::new();
         for (i, name, flow, item) in jobs {
             let saved = batch.waiting.remove(&i);
@@ -335,7 +341,7 @@ impl Run {
                 let mut seed = Scope::new(&child.state, None, child_context.at(&ctx.id));
                 seed.set("item", item)?;
                 seed.set("index", i)?;
-                if ctx.options.capture.handoffs {
+                if ctx.options.capture.handoffs && !ctx.options.observers.is_empty() {
                     ctx.emit(
                         crate::EventKind::Handoff,
                         json!({"child":ctx.id,"index":i,"direction":"in","keys":["item","index"]}),
@@ -394,7 +400,7 @@ impl Run {
                 }
                 let result = (|| {
                     for bundle in &prior.record.commit_log {
-                        if worker.frames.is_empty() {
+                        if worker.frames.is_empty() && !worker.root.options.observers.is_empty() {
                             worker.root.at(&ctx.id).emit(
                                 crate::EventKind::Commit,
                                 json!({"writes":bundle.trace,"seed":true}),
@@ -434,7 +440,7 @@ impl Run {
                             stage: paused.paused_stage_id,
                             question: paused.pause_data,
                             answers: paused.answers,
-                            frames: paused.frames,
+                            frames: Arc::unwrap_or_clone(paused.frames),
                         })
                     })
                 });
@@ -504,7 +510,7 @@ impl Run {
                 }
                 Ok(None) => {}
             }
-            if ctx.options.capture.handoffs {
+            if ctx.options.capture.handoffs && !ctx.options.observers.is_empty() {
                 ctx.emit(crate::EventKind::Handoff,json!({"direction":"out","child":ctx.id,"index":i,"keys":child.state.keys().collect::<Vec<_>>()}))
             }
             self.invoke(&ctx, |_| Ok(()))?;

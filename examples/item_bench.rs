@@ -37,22 +37,30 @@ fn pixels(opts: &Options) -> Result<(Vec<u128>, usize)> {
     Ok((samples, bytes))
 }
 
-fn recovery(opts: &Options) -> Result<(Vec<u128>, usize)> {
+fn recovery(opts: &Options, buffered: bool) -> Result<(Vec<u128>, usize)> {
     let f = workload::batch(Arc::default());
     let mut samples = Vec::new();
     let mut peak = 0;
     for trial in 0..12 {
         let start = Instant::now();
+        let mut buffer = Vec::new();
         let mut out = f.start(opts.clone())?;
         for id in [7, 301, 999] {
             let Outcome::Paused(p) = out else {
                 panic!("missing question")
             };
             assert_eq!(p.pause_data, id);
-            let saved = p.save()?;
-            peak = peak.max(saved.len());
-            drop(p);
-            out = f.resume(Checkpoint::load(&saved)?, json!(10000 + id), opts.clone())?;
+            if buffered {
+                p.save_into(&mut buffer)?;
+                peak = peak.max(buffer.len());
+                drop(p);
+                out = f.resume_saved(&buffer, json!(10000 + id), opts.clone())?;
+            } else {
+                let saved = p.save()?;
+                peak = peak.max(saved.len());
+                drop(p);
+                out = f.resume(Checkpoint::load(&saved)?, json!(10000 + id), opts.clone())?;
+            }
         }
         let r = out.complete()?;
         let elapsed = start.elapsed().as_micros();
@@ -77,7 +85,7 @@ fn recovery(opts: &Options) -> Result<(Vec<u128>, usize)> {
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let job = args.next().expect("pixels or recovery");
+    let job = args.next().expect("pixels, recovery or buffered");
     let mode = args.next().expect("off, full or delta");
     let opts = Options {
         recording: mode != "off",
@@ -91,8 +99,8 @@ fn main() -> Result<()> {
     };
     let (mut times, bytes) = match job.as_str() {
         "pixels" => pixels(&opts)?,
-        "recovery" => recovery(&opts)?,
-        _ => panic!("expected pixels or recovery"),
+        "recovery" | "buffered" => recovery(&opts, job == "buffered")?,
+        _ => panic!("expected pixels, recovery or buffered"),
     };
     times.sort_unstable();
     let n = times.len();

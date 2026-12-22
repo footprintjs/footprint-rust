@@ -1055,7 +1055,7 @@ impl Flow {
                         m.paused
                             .as_mut()
                             .unwrap()
-                            .frames
+                            .frames_mut()
                             .front_mut()
                             .unwrap()
                             .placement = Some(saved);

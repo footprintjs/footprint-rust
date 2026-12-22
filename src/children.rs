@@ -79,15 +79,14 @@ impl ChildSession {
             .get(&self.implementation)
             .ok_or_else(|| Error("missing child implementation".into()))?;
         let p = self.waiting.as_ref().expect("matched");
-        p.verify()?;
         if p.settings != Checkpoint::settings(&opts)
             || p.revision != opts.revision
             || p.chart != f.checkpoint_shape()
         {
             return Err(Error("child revision mismatch".into()));
         }
-        let p = self.waiting.take().expect("matched");
-        match f.resume(p, answer, opts) {
+        let p = crate::execution::VerifiedCheckpoint::claim(&mut self.waiting)?;
+        match f.resume_checked(p, answer, opts) {
             Ok(o) => {
                 self.accept(o);
                 Ok(())

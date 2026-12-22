@@ -1,3 +1,4 @@
+mod checksum;
 use crate::{Context, Error, Flow, Journal, Options, Result, Run, Scope, State, check_name};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -78,9 +79,13 @@ pub struct Checkpoint {
     pub(crate) chart: Value,
     #[serde(default)]
     pub(crate) answers: Vec<crate::questions::Answered>,
-    pub(crate) frames: VecDeque<Frame>,
+    // The executor and caller can retain the same immutable continuation.
+    pub(crate) frames: Arc<VecDeque<Frame>>,
 }
 impl Checkpoint {
+    pub(crate) fn frames_mut(&mut self) -> &mut VecDeque<Frame> {
+        Arc::make_mut(&mut self.frames)
+    }
     pub fn occurrence(&self) -> &str {
         self.frames.back().map_or("", |f| f.address.as_str())
     }
@@ -89,14 +94,17 @@ impl Checkpoint {
     }
     // Accidental corruption check only. Checkpoints must be kept in trusted storage.
     fn checksum(&self) -> Result<u64> {
-        let mut v = serde_json::to_value(self).map_err(|e| Error(e.to_string()))?;
-        v["integrity"] = json!(0);
-        let bytes = serde_json::to_vec(&v).map_err(|e| Error(e.to_string()))?;
-        Ok(bytes.into_iter().fold(0xcbf29ce484222325u64, |x, b| {
-            (x ^ u64::from(b)).wrapping_mul(1099511628211)
-        }))
+        checksum::checksum(self)
     }
     pub fn verify(&self) -> Result<()> {
+        if self.integrity != self.checksum()?.to_string() {
+            return Err(Error(
+                "invalid checkpoint identity, version or contents".into(),
+            ));
+        }
+        self.validate_frames()
+    }
+    fn validate_frames(&self) -> Result<()> {
         // Before v2 a previously supplied answer had no question identity.
         // v3 adds pending item workers. Older readers must reject these frames.
         let compatible = if self.frames.iter().any(|frame| frame.items.is_some()) {
@@ -106,7 +114,6 @@ impl Checkpoint {
         };
         if !compatible
             || self.revision.is_empty()
-            || self.integrity != self.checksum()?.to_string()
             || self.frames.is_empty()
             || self.execution_count == 0
             || self.occurrence().split('#').next() != Some(&self.paused_stage_id)
@@ -115,7 +122,7 @@ impl Checkpoint {
                 "invalid checkpoint identity, version or contents".into(),
             ));
         }
-        for f in &self.frames {
+        for f in self.frames.iter() {
             if f.address
                 .rsplit_once('#')
                 .and_then(|(_, i)| i.parse::<usize>().ok())
@@ -139,10 +146,41 @@ impl Checkpoint {
     pub fn save(&self) -> Result<Vec<u8>> {
         serde_json::to_vec(self).map_err(|e| Error(e.to_string()))
     }
+    /// Replace the contents of a caller-owned buffer, reusing its capacity.
+    /// A serialization error leaves the buffer empty.
+    pub fn save_into(&self, buffer: &mut Vec<u8>) -> Result<()> {
+        buffer.clear();
+        serde_json::to_writer(&mut *buffer, self).map_err(|e| {
+            buffer.clear();
+            Error(e.to_string())
+        })
+    }
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        serde_json::from_slice(bytes).map_err(|e| Error(e.to_string()))
+    }
     pub fn load(bytes: &[u8]) -> Result<Self> {
-        let p: Self = serde_json::from_slice(bytes).map_err(|e| Error(e.to_string()))?;
+        let p = Self::decode(bytes)?;
         p.verify()?;
         Ok(p)
+    }
+}
+
+// Only an owned, verified checkpoint can enter the execution loop. No
+// application code can change public checkpoint fields after validation.
+pub(crate) struct VerifiedCheckpoint(Checkpoint);
+
+impl VerifiedCheckpoint {
+    fn new(p: Checkpoint) -> Result<Self> {
+        p.verify()?;
+        Ok(Self(p))
+    }
+
+    pub(crate) fn claim(waiting: &mut Option<Checkpoint>) -> Result<Self> {
+        let p = waiting
+            .as_ref()
+            .ok_or_else(|| Error("missing child wait".into()))?;
+        p.verify()?;
+        Ok(Self(waiting.take().expect("verified wait")))
     }
 }
 
@@ -192,16 +230,16 @@ impl<'a> Executor<'a> {
         self.drive(None)
     }
     pub fn resume(&mut self, checkpoint: Checkpoint, answer: Value) -> Result<Outcome> {
-        checkpoint.verify()?;
+        let checked = VerifiedCheckpoint::new(checkpoint)?;
         if self.failure.is_some()
             || self.last.is_some()
                 && self
                     .checkpoint()
-                    .is_none_or(|p| p.integrity != checkpoint.integrity)
+                    .is_none_or(|p| p.integrity != checked.0.integrity)
         {
             return Err(Error("stale checkpoint".into()));
         }
-        self.drive(Some((checkpoint, answer)))
+        self.drive(Some((checked, answer)))
     }
     pub fn checkpoint(&self) -> Option<&Checkpoint> {
         if let Some(Outcome::Paused(c)) = &self.last {
@@ -217,7 +255,7 @@ impl<'a> Executor<'a> {
             None => self.failure.as_ref().map(|f| &f.run),
         }
     }
-    fn drive(&mut self, resume: Option<(Checkpoint, Value)>) -> Result<Outcome> {
+    fn drive(&mut self, resume: Option<(VerifiedCheckpoint, Value)>) -> Result<Outcome> {
         self.journal.clear();
         self.last = None;
         self.failure = None;
@@ -342,7 +380,7 @@ impl Machine {
             paused_stage_id: id,
             pause_data: data,
             execution_count: self.count.load(Ordering::Relaxed),
-            visit_counts: self.visits.clone(),
+            visit_counts: std::mem::take(&mut self.visits),
             chart: Value::Null,
             answers: std::mem::take(&mut self.answers),
             marks: self.root.hidden(),
@@ -352,12 +390,12 @@ impl Machine {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
-            frames: VecDeque::new(),
+            frames: Arc::default(),
         })
     }
     pub fn capture(&mut self, pc: usize, run: &mut Run, address: String) {
         if let Some(p) = &mut self.paused {
-            p.frames.push_front(Frame {
+            p.frames_mut().push_front(Frame {
                 pc,
                 placements: placements(run),
                 run: std::mem::take(run),
@@ -404,6 +442,19 @@ impl Flow {
         answer: Value,
         options: Options,
     ) -> Result<Outcome> {
+        self.resume_checked(VerifiedCheckpoint::new(checkpoint)?, answer, options)
+    }
+    /// Decode and resume a trusted saved checkpoint with one verification.
+    /// Use Checkpoint::load when the caller needs to inspect it first.
+    pub fn resume_saved(&self, bytes: &[u8], answer: Value, options: Options) -> Result<Outcome> {
+        self.resume(Checkpoint::decode(bytes)?, answer, options)
+    }
+    pub(crate) fn resume_checked(
+        &self,
+        checkpoint: VerifiedCheckpoint,
+        answer: Value,
+        options: Options,
+    ) -> Result<Outcome> {
         self.drive(options, Some((checkpoint, answer)))
             .map_err(|f| f.error)
     }
@@ -416,7 +467,7 @@ impl Flow {
     fn drive(
         &self,
         options: Options,
-        resume: Option<(Checkpoint, Value)>,
+        resume: Option<(VerifiedCheckpoint, Value)>,
     ) -> std::result::Result<Outcome, Box<Failure>> {
         drive_with(Some(self), options, resume, |run, machine| {
             self.walk(run, machine, "", 0)
@@ -429,7 +480,7 @@ impl Flow {
 pub(crate) fn drive_with(
     chart: Option<&Flow>,
     options: Options,
-    resume: Option<(Checkpoint, Value)>,
+    resume: Option<(VerifiedCheckpoint, Value)>,
     execute: impl FnOnce(&mut Run, &mut Machine) -> Result<()>,
 ) -> std::result::Result<Outcome, Box<Failure>> {
     let mut run = Run::default();
@@ -467,8 +518,7 @@ pub(crate) fn drive_with(
             }
             lifecycle = Some(machine.root.clone());
         }
-        if let Some((p, answer)) = resume {
-            p.verify()?;
+        if let Some((VerifiedCheckpoint(p), answer)) = resume {
             if p.settings != Checkpoint::settings(&machine.root.options)
                 || p.revision != machine.root.options.revision
             {
@@ -487,7 +537,7 @@ pub(crate) fn drive_with(
                 machine.root.hide(&key)
             }
             machine.visits = p.visit_counts;
-            machine.frames = p.frames;
+            machine.frames = Arc::unwrap_or_clone(p.frames);
             machine.answer = Some(crate::questions::Answered {
                 question: p.pause_data,
                 answer,
@@ -523,8 +573,9 @@ pub(crate) fn drive_with(
             paused.chart = chart
                 .ok_or_else(|| Error("this chart cannot pause".into()))?
                 .checkpoint_shape();
+            // Validate the new frames and seal once, before the checkpoint leaves the engine.
+            paused.validate_frames()?;
             paused.integrity = paused.checksum()?.to_string();
-            paused.verify()?;
             return Ok(Outcome::Paused(paused));
         }
         if machine.answer.is_some() || !machine.frames.is_empty() {

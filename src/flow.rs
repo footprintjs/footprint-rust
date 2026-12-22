@@ -546,6 +546,10 @@ impl Flow {
         self.projections.insert(id.into(), Box::new(project));
         self
     }
+    /// Execute bounded child flows and collect their outputs in input order.
+    /// Use `start` and `resume` for pausable items. Waiting items are offered
+    /// in index order. On resume only the current item's factory is called
+    /// again. It must recreate the same graph from the saved input and index.
     pub fn parallel_for_each(
         mut self,
         id: &str,
@@ -710,6 +714,7 @@ impl Flow {
         let mut pc = 0;
         let mut resume = None;
         let mut placement = None;
+        let mut items = None;
         let mut waits = std::collections::VecDeque::new();
         if let Some(frame) = m.frames.pop_front() {
             pc = frame.pc;
@@ -722,17 +727,21 @@ impl Flow {
                         | Step::Decide(..)
                         | Step::Fork(..)
                         | Step::Select(..)
+                        | Step::Each(..)
                 )
             ) {
                 return Err(Error("invalid checkpoint position".into()));
             }
             *run = frame.run;
-            for (k, id) in frame.placements {
-                if let Some(child) = run.children.get_mut(&k) {
-                    child.placement = Some(id)
-                }
+            for (path, id) in frame.placements {
+                let child = path
+                    .split('\u{1f}')
+                    .try_fold(&mut *run, |r, k| r.children.get_mut(k))
+                    .ok_or_else(|| Error("missing saved child placement".into()))?;
+                child.placement = Some(id);
             }
             waits = frame.waits;
+            items = frame.items;
             m.branch_results = frame.branch_results;
             placement = frame.placement;
             resume = Some(frame.address)
@@ -1070,55 +1079,108 @@ impl Flow {
                     run.phase(&ctx, Phase::Exit)?;
                 }
                 Step::Each(id, source, into, max, build, policy) => {
-                    let ctx = m.next(prefix, id)?;
-                    let mut scope = Scope::new(&run.state, None, ctx.clone());
-                    let items = scope
-                        .read(source)?
-                        .as_array()
-                        .ok_or_else(|| Error(format!("{source} must be an array")))?
-                        .clone();
-                    if items.len() > *max {
-                        ctx.emit(
-                            crate::EventKind::Truncated,
-                            json!({"total":items.len(),"kept":max}),
-                        )
-                    }
-                    let jobs = items
-                        .into_iter()
-                        .take(*max)
-                        .enumerate()
-                        .map(|(i, item)| Ok((format!("{id}~{i}"), build(&item, i)?, item)))
-                        .collect::<Result<Vec<_>>>()?;
-                    let mut fan = Run::default();
-                    let mut output = match fan.fanout(m, prefix, jobs, *policy, depth) {
-                        Ok(output) => output,
-                        Err(error) => {
-                            let pending = scope.finish();
-                            run.record.commit_log.extend(fan.record.commit_log);
-                            for (name, child) in fan.children {
-                                run.keep_child(&name, child);
-                            }
-                            if *policy == FailurePolicy::FailFast && ctx.check().is_ok() {
-                                run.commit(&ctx, pending)?;
-                            }
-                            return Err(error);
-                        }
+                    let ctx = match resume.take() {
+                        Some(address) if items.is_some() => m.root.at(&address),
+                        Some(_) => return Err(Error("missing item checkpoint".into())),
+                        None => m.next(prefix, id)?,
                     };
-                    if let Some(project) = self.projections.get(id) {
-                        for (i, item) in output.iter_mut().enumerate() {
-                            if let Some(fields) = item.as_object() {
-                                *item = project(i, fields)?
-                            }
+                    let mut scope = Scope::new(&run.state, None, ctx.clone());
+                    let (mut batch, jobs) = if let Some(mut batch) = items.take() {
+                        let i = batch
+                            .next()
+                            .ok_or_else(|| Error("no waiting item".into()))?;
+                        if batch.policy != *policy || i >= batch.len || batch.len > *max {
+                            return Err(Error("item policy or index changed".into()));
                         }
+                        // During suspension the source is immutable. Resolve just the
+                        // requested input without observing the whole array again.
+                        let mut parts = source.split('.');
+                        let item = scope
+                            .peek(parts.next().unwrap())
+                            .and_then(|v| crate::scope::descend(v, parts))
+                            .and_then(|v| v.get(i))
+                            .ok_or_else(|| Error("missing item input".into()))?;
+                        let flow = build(item, i)?;
+                        let item = item.clone();
+                        scope.reads = std::mem::take(&mut batch.reads);
+                        (*batch, vec![(i, format!("{id}~{i}"), flow, item)])
+                    } else {
+                        let inputs = scope
+                            .read(source)?
+                            .as_array()
+                            .ok_or_else(|| Error(format!("{source} must be an array")))?;
+                        if inputs.len() > *max {
+                            ctx.emit(
+                                crate::EventKind::Truncated,
+                                json!({"total":inputs.len(),"kept":max}),
+                            );
+                        }
+                        let jobs = inputs
+                            .iter()
+                            .take(*max)
+                            .enumerate()
+                            .map(|(i, item)| {
+                                Ok((i, format!("{id}~{i}"), build(item, i)?, item.clone()))
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        (
+                            crate::parallel::ItemBatch::new(
+                                jobs.len(),
+                                run.record.commit_log.len(),
+                                *policy,
+                            ),
+                            jobs,
+                        )
+                    };
+                    let mut fan = Run::default();
+                    let result = fan.fanout(m, prefix, jobs, &mut batch, depth);
+                    run.record.commit_log.extend(fan.record.commit_log);
+                    // Finish the source borrow before transferring completed children.
+                    if let Err(error) = result {
+                        let pending = scope.finish();
+                        for (name, child) in fan.children {
+                            run.keep_child(&name, child);
+                        }
+                        if *policy == FailurePolicy::FailFast && ctx.check().is_ok() {
+                            run.commit(&ctx, pending)?;
+                        }
+                        return Err(error);
+                    }
+                    if batch.next().is_some() {
+                        batch.reads = scope.reads;
+                        for (name, child) in fan.children {
+                            run.keep_child(&name, child);
+                        }
+                        batch.suspend(m, pc, run, ctx.id);
+                        return Ok(());
+                    }
+                    // Project exactly once, after all answers are in. A completed
+                    // item can live in this leg or in an earlier saved frame.
+                    let mut output = Vec::with_capacity(batch.len);
+                    for i in 0..batch.len {
+                        ctx.check()?;
+                        if batch.failed.contains(&i) {
+                            output.push(Value::Null);
+                            continue;
+                        }
+                        let name = format!("{id}~{i}");
+                        let child = fan
+                            .children
+                            .get(&name)
+                            .or_else(|| run.children.get(&name))
+                            .ok_or_else(|| Error(format!("missing item result {name}")))?;
+                        output.push(match self.projections.get(id) {
+                            Some(project) => project(i, &child.state)?,
+                            None => Value::Object(child.state.clone()),
+                        });
                     }
                     scope.set(into, Value::Array(output))?;
                     let mut pending = scope.finish();
-                    if !fan.record.commit_log.is_empty()
+                    if batch.began_at < run.record.commit_log.len()
                         && let Some(b) = &mut pending.bundle
                     {
-                        b.began_at = Some(run.record.commit_log.len());
+                        b.began_at = Some(batch.began_at);
                     }
-                    run.record.commit_log.extend(fan.record.commit_log);
                     for (name, child) in fan.children {
                         run.keep_child(&name, child)
                     }

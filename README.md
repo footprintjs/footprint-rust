@@ -156,7 +156,32 @@ The full child state remains available through `run.children`.
 `parallel_for_each` caps admitted items. `Options::max_concurrency` bounds
 workers per fan-out. Nested fan-outs have their own worker sets.
 
-Rust checkpoint version 2 stores question and answer pairs. A version 1
+### Resume a batch
+
+An item flow can use `pausable` or `interrupt`. Use `Flow::start` and
+`Flow::resume` as in the approval example. The first leg lets admitted items
+finish or reach a question. A failure under fail-fast stops the batch.
+`Checkpoint::paused_stage_id` identifies the question, for example
+`each~7/review`. The lowest waiting index receives the next answer. If it asks
+again, its next question comes before the next item.
+
+Only the item receiving an answer is rebuilt from its original input and
+index. Keep the factory deterministic and free of external effects. A stage
+using `interrupt` re-enters from its beginning. Earlier stages and completed
+siblings stay settled. `item_output` runs in input order once all waits settle.
+It skips failed items under best effort, which keep a JSON null slot. The
+parent receives one output array. A saved batch includes the completed
+children and all remaining continuations. For large inputs, keep bulk data
+outside the checkpoint and pass stable resource IDs.
+
+The [batch example](examples/item_recovery.rs) handles one invocation at a
+time. The [restart test](scripts/items.mjs) sends the checkpoint to a new
+process for each of three approvals among 1,000 items. Run it with
+`node scripts/items.mjs` after installing the comparison dependencies.
+
+Checkpoints with suspended item batches use private version 3. The portable
+record format is unchanged. Ordinary checkpoints still use version 2 for
+question and answer pairs. A version 1
 checkpoint is accepted only if it has no earlier positional answers.
 Set `Options::revision` to your application’s implementation version and
 change it when callback behavior changes. Restore checkpoints with the same

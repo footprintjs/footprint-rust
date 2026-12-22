@@ -19,7 +19,29 @@ pub(crate) struct Frame {
     pub waits: VecDeque<BranchWait>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_results: Option<State>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Box<crate::parallel::ItemBatch>>,
     pub placements: BTreeMap<String, String>,
+}
+
+// Run::placement belongs to the private checkpoint, outside portable JSON.
+// Completed items may themselves own nested or repeated child runs. Preserve
+// those addresses, including when another item is the one waiting.
+fn placements(run: &Run) -> BTreeMap<String, String> {
+    fn visit(run: &Run, prefix: &str, out: &mut BTreeMap<String, String>) {
+        for (key, child) in &run.children {
+            let path = format!("{prefix}{key}");
+            if !child.children.is_empty() {
+                visit(child, &format!("{path}\u{1f}"), out);
+            }
+            if let Some(id) = &child.placement {
+                out.insert(path, id.clone());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    visit(run, "", &mut out);
+    out
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BranchWait {
@@ -76,7 +98,13 @@ impl Checkpoint {
     }
     pub fn verify(&self) -> Result<()> {
         // Before v2 a previously supplied answer had no question identity.
-        if !(self.version == 2 || self.version == 1 && self.answers.is_empty())
+        // v3 adds pending item workers. Older readers must reject these frames.
+        let compatible = if self.frames.iter().any(|frame| frame.items.is_some()) {
+            self.version == 3
+        } else {
+            self.version == 2 || self.version == 1 && self.answers.is_empty()
+        };
+        if !compatible
             || self.revision.is_empty()
             || self.integrity != self.checksum()?.to_string()
             || self.frames.is_empty()
@@ -331,15 +359,12 @@ impl Machine {
         if let Some(p) = &mut self.paused {
             p.frames.push_front(Frame {
                 pc,
-                placements: run
-                    .children
-                    .iter()
-                    .filter_map(|(k, v)| v.placement.clone().map(|id| (k.clone(), id)))
-                    .collect(),
+                placements: placements(run),
                 run: std::mem::take(run),
                 address,
                 placement: None,
                 waits: Default::default(),
+                items: None,
                 branch_results: self.branch_results.take(),
             });
         }
@@ -492,6 +517,9 @@ pub(crate) fn drive_with(
         }
         machine.root.check()?;
         if let Some(mut paused) = machine.paused {
+            if paused.frames.iter().any(|frame| frame.items.is_some()) {
+                paused.version = 3;
+            }
             paused.chart = chart
                 .ok_or_else(|| Error("this chart cannot pause".into()))?
                 .checkpoint_shape();

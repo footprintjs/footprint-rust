@@ -154,12 +154,15 @@ for (const cross of [false,true]) {
       const jsRun = await quiet(() => resume(kind, fast, cross));
       const rs = native({ kind:'resume',case:kind,fast,cross });
       assert.equal(jsRun.pauses, kind === 'direct' ? 0 : 1);
-      assert.equal(rs.pauses, ['items','direct'].includes(kind) ? 0 : 1);
+      assert.equal(rs.pauses, kind === 'items' ? 2 : kind === 'direct' ? 0 : 1);
       if (kind === 'lazy' || kind === 'items') {
         assert.match(jsRun.error, kind === 'items' ? /each~0\/ask.*not found/ : /sub\/ask.*not found/);
         if (kind === 'items') {
-          assert.match(rs.error,/cannot pause inside parallel_for_each/);
-          assert.equal(rs.state.joined, undefined);
+          assert.equal(rs.error, null);
+          assert.equal(rs.state.joined, true);
+          assert.deepEqual(rs.state.out, [
+            { item:1, index:0, answer:'yes' }, { item:2, index:1, answer:'yes' },
+          ]);
         } else {
           assert.equal(rs.error,null);
           assert.deepEqual(rs.state,{ n:0, answer:'yes', joined:true });

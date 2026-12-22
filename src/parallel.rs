@@ -2,11 +2,73 @@ use crate::stop::{Slot, dispatch};
 use crate::{
     Error, FailurePolicy, Flow, Phase, Result, Run, Scope, Stage, State, execution::Machine,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, mpsc},
     thread,
 };
+
+// Completed runs already live in the parent. Only unfinished items need
+// continuations. The lowest index owns the current question, even if other
+// workers reached their questions earlier.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ItemBatch {
+    pub len: usize,
+    pub began_at: usize,
+    pub reads: Vec<String>,
+    pub policy: FailurePolicy,
+    pub failed: BTreeSet<usize>,
+    waiting: BTreeMap<usize, ItemWait>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ItemWait {
+    address: String,
+    shape: Value,
+    visits: BTreeMap<String, usize>,
+    stage: String,
+    question: Value,
+    answers: Vec<crate::questions::Answered>,
+    frames: VecDeque<crate::execution::Frame>,
+}
+
+struct ItemResult {
+    index: usize,
+    name: String,
+    ctx: crate::Context,
+    child: Run,
+    current: String,
+    outcome: Result<Option<Box<ItemWait>>>,
+}
+
+impl ItemBatch {
+    pub fn new(len: usize, began_at: usize, policy: FailurePolicy) -> Self {
+        Self {
+            len,
+            began_at,
+            policy,
+            reads: vec![],
+            failed: BTreeSet::new(),
+            waiting: BTreeMap::new(),
+        }
+    }
+    pub fn next(&self) -> Option<usize> {
+        self.waiting.keys().next().copied()
+    }
+    pub fn suspend(mut self, m: &mut Machine, pc: usize, run: &mut Run, address: String) {
+        // Promote the active path into the ordinary frame stack. This keeps
+        // occurrence(), question matching and nested mounts on the same path.
+        let active = self.waiting.values_mut().next().expect("waiting item");
+        m.answers = std::mem::take(&mut active.answers);
+        m.pause(std::mem::take(&mut active.stage), active.question.take());
+        m.capture(pc, run, address);
+        let paused = m.paused.as_mut().unwrap();
+        paused.frames.append(&mut active.frames);
+        paused.frames.front_mut().unwrap().items = Some(Box::new(self));
+    }
+}
 
 // Workers borrow a read-only view. The receiver observes actual completion order.
 // Always join every handle, including after a panic, before releasing the parent.
@@ -239,35 +301,51 @@ impl Run {
         &mut self,
         m: &mut Machine,
         prefix: &str,
-        jobs: Vec<(String, Flow, Value)>,
-        policy: FailurePolicy,
+        jobs: Vec<(usize, String, Flow, Value)>,
+        batch: &mut ItemBatch,
         depth: usize,
-    ) -> Result<Vec<Value>> {
-        let mut values = vec![Value::Null; jobs.len()];
-        for (_, flow, _) in &jobs {
+    ) -> Result<()> {
+        let policy = batch.policy;
+        for (_, _, flow, _) in &jobs {
             flow.validate()?;
         }
         let mut prepared = vec![];
         let mut active = std::collections::BTreeMap::new();
-        for (i, (name, flow, item)) in jobs.into_iter().enumerate() {
-            let ctx = m.next(prefix, &name)?;
+        for (i, name, flow, item) in jobs {
+            let saved = batch.waiting.remove(&i);
+            let ctx = if let Some(wait) = &saved {
+                if wait.shape != flow.checkpoint_shape()
+                    || wait.address.split('#').next() != Some(format!("{prefix}{name}").as_str())
+                    || m.frames.is_empty()
+                    || m.answer.is_none()
+                {
+                    return Err(Error("item implementation or address changed".into()));
+                }
+                m.root.at(&wait.address)
+            } else {
+                m.next(prefix, &name)?
+            };
             let mut child = Run::default();
             let mut child_context = m.root.child(&ctx.id);
-            let mut seed = Scope::new(&child.state, None, child_context.at(&ctx.id));
-            seed.set("item", item)?;
-            seed.set("index", i)?;
-            if ctx.options.capture.handoffs {
-                ctx.emit(
-                    crate::EventKind::Handoff,
-                    json!({"child":ctx.id,"index":i,"direction":"in","keys":["item","index"]}),
-                )
+            if saved.is_some() {
+                // Bind the original input without repeating a seed commit.
+                let input = State::from_iter([("item".into(), item), ("index".into(), json!(i))]);
+                child_context.bind(&flow, input)?;
+            } else {
+                let mut seed = Scope::new(&child.state, None, child_context.at(&ctx.id));
+                seed.set("item", item)?;
+                seed.set("index", i)?;
+                if ctx.options.capture.handoffs {
+                    ctx.emit(
+                        crate::EventKind::Handoff,
+                        json!({"child":ctx.id,"index":i,"direction":"in","keys":["item","index"]}),
+                    )
+                }
+                if let Some(bundle) = seed.finish().apply(&mut child.state) {
+                    child.record.commit_log.push(bundle)
+                }
+                child_context.bind(&flow, child.state.clone())?;
             }
-            let pending = seed.finish();
-
-            if let Some(bundle) = pending.apply(&mut child.state) {
-                child.record.commit_log.push(bundle)
-            }
-            child_context.bind(&flow, child.state.clone())?;
             if policy == FailurePolicy::FailFast {
                 let slot = Slot::default();
                 child_context.progress = Some(slot.clone());
@@ -280,7 +358,12 @@ impl Run {
             worker.count = m.count.clone();
             // A branch's mount and its first stage start together, before
             // opening the next item. Later stages allocate IDs as they run.
-            if !flow.is_empty() {
+            if let Some(wait) = saved {
+                worker.visits = wait.visits;
+                worker.frames = std::mem::take(&mut m.frames);
+                worker.answer = m.answer.take();
+                worker.answers = std::mem::take(&mut m.answers);
+            } else if !flow.is_empty() {
                 worker.reserved = Some(m.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
             }
             prepared.push((i, name, flow, ctx, child, worker));
@@ -293,17 +376,30 @@ impl Run {
             move |(i, name, flow, ctx, mut child, mut worker), branch| {
                 worker.root.enter_branch(branch);
                 let path = format!("{prefix}{name}/");
+                let prior = worker.frames.front().map_or(&child, |f| &f.run);
                 if let Some(log) = &worker.root.log
-                    && let Err(e) = log.open(&child.record.initial_state, Some(&name))
+                    && let Err(e) = log.open(&prior.record.initial_state, Some(&name))
                 {
-                    return ((i, name.clone(), ctx, child, worker, Err(e)), Some(name));
+                    return (
+                        ItemResult {
+                            index: i,
+                            name: name.clone(),
+                            ctx,
+                            child,
+                            current: worker.current,
+                            outcome: Err(e),
+                        },
+                        Some(name),
+                    );
                 }
                 let result = (|| {
-                    for bundle in &child.record.commit_log {
-                        worker.root.at(&ctx.id).emit(
-                            crate::EventKind::Commit,
-                            json!({"writes":bundle.trace,"seed":true}),
-                        );
+                    for bundle in &prior.record.commit_log {
+                        if worker.frames.is_empty() {
+                            worker.root.at(&ctx.id).emit(
+                                crate::EventKind::Commit,
+                                json!({"writes":bundle.trace,"seed":true}),
+                            );
+                        }
                         if let Some(log) = &worker.root.log {
                             log.commit(bundle)?
                         }
@@ -311,10 +407,11 @@ impl Run {
                     if let Some(slot) = &worker.root.progress {
                         worker
                             .root
-                            .publish(|| slot.lock().unwrap().item = Some(child.clone()))?;
+                            .publish(|| slot.lock().unwrap().item = Some(prior.clone()))?;
                     }
-                    flow.walk_child(&mut child, &mut worker, &path, depth + 1)
-                })();
+                    Ok(())
+                })()
+                .and_then(|()| flow.walk_child(&mut child, &mut worker, &path, depth + 1));
                 let result = if let Some(log) = &worker.root.log {
                     let end = log.close(if result.is_err() {
                         "failed"
@@ -328,16 +425,44 @@ impl Run {
                     result
                 };
                 let failed = result.is_err().then(|| name.clone());
-                ((i, name, ctx, child, worker, result), failed)
+                let outcome = result.map(|()| {
+                    worker.paused.take().map(|paused| {
+                        Box::new(ItemWait {
+                            address: ctx.id.clone(),
+                            shape: flow.checkpoint_shape(),
+                            visits: paused.visit_counts,
+                            stage: paused.paused_stage_id,
+                            question: paused.pause_data,
+                            answers: paused.answers,
+                            frames: paused.frames,
+                        })
+                    })
+                });
+                (
+                    ItemResult {
+                        index: i,
+                        name,
+                        ctx,
+                        child,
+                        current: worker.current,
+                        outcome,
+                    },
+                    failed,
+                )
             },
         )?;
         if policy == FailurePolicy::FailFast
-            && let Some((_, _, ctx, _, worker, Err(error))) = completed.last()
+            && let Some(ItemResult {
+                ctx,
+                current,
+                outcome: Err(error),
+                ..
+            }) = completed.last()
         {
-            m.current = if worker.current.is_empty() {
+            m.current = if current.is_empty() || current == "root" {
                 ctx.id.clone()
             } else {
-                worker.current.clone()
+                current.clone()
             };
             ctx.emit(crate::EventKind::BranchError, json!({"branch":ctx.id}));
             for (name, ctx, slot) in active.into_values() {
@@ -358,24 +483,35 @@ impl Run {
             }
             return Err(error.clone());
         }
-        for (i, name, ctx, child, worker, result) in completed {
+        for ItemResult {
+            index: i,
+            name,
+            ctx,
+            mut child,
+            outcome,
+            ..
+        } in completed
+        {
             m.root.check()?;
-            if worker.paused.is_some() {
-                return Err(Error("cannot pause inside parallel_for_each".into()));
-            }
-            match result {
-                Ok(()) => values[i] = Value::Object(child.state.clone()),
-                Err(_) => ctx.emit(crate::EventKind::BranchError, json!({"branch":name})),
+            match outcome {
+                Err(_) => {
+                    batch.failed.insert(i);
+                    ctx.emit(crate::EventKind::BranchError, json!({"branch":name}));
+                }
+                Ok(Some(wait)) => {
+                    batch.waiting.insert(i, *wait);
+                    continue;
+                }
+                Ok(None) => {}
             }
             if ctx.options.capture.handoffs {
                 ctx.emit(crate::EventKind::Handoff,json!({"direction":"out","child":ctx.id,"index":i,"keys":child.state.keys().collect::<Vec<_>>()}))
             }
             self.invoke(&ctx, |_| Ok(()))?;
             self.phase(&ctx, Phase::Repeat)?;
-            let mut child = child;
             child.placement = Some(ctx.id.clone());
             self.keep_child(&name, child);
         }
-        Ok(values)
+        Ok(())
     }
 }

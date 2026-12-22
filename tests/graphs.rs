@@ -136,7 +136,12 @@ fn item_output_failure_and_empty() -> Result<()> {
             FailurePolicy::FailFast,
             |_, _| Ok(Flow::new().pausable("question", |_| Ok(Some(Value::Null)), |_, _| Ok(()))),
         );
-    assert!(f.run().unwrap_err().0.contains("cannot pause"));
+    let Outcome::Paused(cp) = f.start(Options::default())? else {
+        panic!("missing item prompt")
+    };
+    assert_eq!(cp.paused_stage_id, "each~0/question");
+    let done = f.resume(cp, Value::Null, Options::default())?.complete()?;
+    assert_eq!(done.state["out"], json!([{"item":1,"index":0}]));
     Ok(())
 }
 #[test]

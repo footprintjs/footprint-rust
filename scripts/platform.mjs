@@ -30,7 +30,7 @@ async function suite(name) {
     const lines = (partial + data.toString()).split(/\r?\n/);
     partial = lines.pop();
     summaries.push(...lines.filter(line =>
-      /^(PASS (\d+ (Rust checks|rounds|capture|masked|terminal fork)|generated seeds|B05 |H0[234] |reference |pinned)|\d+\/\d+ |UNAVAILABLE |KNOWN |# (pass|skipped) |\d+ scenarios)/.test(line)
+      /^(PASS (\d+ (Rust checks|rounds|capture|masked|terminal fork)|generated seeds|B05 |H0[234] |I02 |reference |pinned)|\d+\/\d+ |UNAVAILABLE |KNOWN |# (pass|skipped) |\d+ scenarios)/.test(line)
     ));
   });
   child.stderr.on('data', data => { log.write(data); process.stderr.write(data); });

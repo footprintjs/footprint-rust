@@ -1,18 +1,18 @@
 # Rust verification and limits
 
-[Crate guide](README.md) · [63-task evidence](../footprint-rust-parity/coverage.md) · [FootPrintJS findings](../footprint-rust-parity/footprintjs-findings.md) · [Stop-signal plan](FORK-STOP.md)
+[Crate guide](README.md) · [63-task evidence](../footprint-rust-parity/coverage.md) · [FootPrintJS findings](../footprint-rust-parity/footprintjs-findings.md) · [Fail-fast behavior](FORK-STOP.md)
 
-**Tested versions.** Rust `7d9b385` (crate 0.2.0, unpublished), shared cases `5d53643`, FootPrintJS 15.3.0, Foottrace 4.2.0 and Node 24.21.0. The runtime uses Serde and serde_json. The allocation probe uses a development dependency. Node runs the optional reference comparisons.
+**Tested versions.** Rust `de5a0b9` (crate 0.2.0, unpublished), shared cases `5d53643`, FootPrintJS 15.3.0 for the shared baseline and 15.4.0 for B05, Foottrace 4.2.0 and Node 24.21.0. Separately, the JS probe and all four paired B05 cases passed locally with FootPrintJS 15.4.0 and Foottrace 4.3.1. The runtime uses Serde and serde_json. The allocation probe uses a development dependency. Node runs the optional reference comparisons.
 
 ## G05 native matrix
 
-**All six native jobs passed.** [Private workflow run](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50928422227) at snapshot [1c060c7](https://github.com/footprintjs/footprint-rs-g05/commit/1c060c71fce97af5eefd167ae747004776e5506e). Each link below opens a job log. The [saved verification summary](../footprint-rust-parity/g05-results.json) records the exact source revisions, job identifiers and common test results.
+**All six native jobs passed.** [Private workflow run](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50990101655) at snapshot [da64e90](https://github.com/footprintjs/footprint-rs-g05/commit/da64e902c4c97de1f5b8ad5d109d9cd51917ed62). Each link below opens a job log. The [saved verification summary](../footprint-rust-parity/g05-results.json) records the exact source revisions, job identifiers and common test results. The [previous verification](../footprint-rust-parity/g05-7d9b385.json) covers the earlier implementation.
 
 | Runner OS | Native Rust host | Rust 1.88.0 | Rust 1.100.1 |
 | --- | --- | --- | --- |
-| Ubuntu 24.04.5 LTS | `x86_64-unknown-linux-gnu` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50928422227/job/157214330657) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50928422227/job/157214330045) |
-| Microsoft Windows Server 2025 10.0.26100 Datacenter | `x86_64-pc-windows-msvc` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50928422227/job/157214330634) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50928422227/job/157214330629) |
-| macOS 15.8.3 24H241 | `aarch64-apple-darwin` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50928422227/job/157214330508) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50928422227/job/157214330656) |
+| Ubuntu 24.04.5 LTS | `x86_64-unknown-linux-gnu` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50990101655/job/157418373827) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50990101655/job/157418374016) |
+| Microsoft Windows Server 2025 10.0.26100 Datacenter | `x86_64-pc-windows-msvc` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50990101655/job/157418373432) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50990101655/job/157418373978) |
+| macOS 15.8.3 24H241 | `aarch64-apple-darwin` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50990101655/job/157418374111) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50990101655/job/157418373840) |
 
 Both versions also passed on a local Apple Silicon Mac running macOS 26.7.3. Local negative controls rejected a deliberately incorrect host and compiler version. Rust 1.88 is the declared minimum. The matrix tests two exact releases. Other targets and intermediate releases remain unverified.
 
@@ -22,7 +22,8 @@ The [workflow](scripts/g05.yml) runs in a dedicated private repository on pushes
 
 | Evidence | Observed result |
 | --- | --- |
-| [Local gate](scripts/check.mjs) | Formatting and Clippy with warnings denied passed. **118 Rust checks each in debug and release**, including documentation and compile-fail examples. Zero ignored tests. 13 JS runner checks passed with zero skips. |
+| [Local gate](scripts/check.mjs) | Formatting and Clippy with warnings denied passed. **126 Rust checks each in debug and release**, including documentation and compile-fail examples. Zero ignored tests. 13 JS runner checks passed with zero skips. |
+| [B05](scripts/b05/check.mjs) | FootPrintJS 15.4.0 paired with native Rust for full and delta recording with fail-fast and best effort. All four combinations passed. Foottrace verified closure, counts and replay. |
 | [Pin](scripts/reference.mjs) | 15 JS entry points and 206 value exports by entry point, plus option defaults, type declaration digests and fixture inputs. Zod declarations are checked statically. |
 | [Common records](scripts/verify.mjs) | Rust 9/9 through the verifier and Foottrace replay. Swift at `292bb35` separately rechecked 9/9. |
 | [Live comparisons](scripts/parity.mjs) | 23/23 scoped workflows, three standalone decisions and a typed record replay. These cases select matching policies. |
@@ -30,18 +31,19 @@ The [workflow](scripts/g05.yml) runs in a dedicated private repository on pushes
 | [Capture profiles](scripts/profiles.mjs) | 72 combinations of full, summary or disabled read and write observation, two commit encodings, two attribution settings and two nested-path settings. The driver compares the recorded subset, prefix states and readback. |
 | [Boundaries](scripts/boundaries.mjs) and [storage](tests/storage.rs) | JS and Rust entries read in both directions. Nested and repeated placements, pause legs, sink errors, incomplete records, modified writes and early joins are covered. Four JS helper limitations remain explicitly unavailable. |
 | [Generated cases](scripts/generated.mjs) | Seeds 1–256 passed. Three malformed charts rejected. Twelve approvals, twelve masked failures and twelve nested forks with a join passed. The twelve terminal-fork variants expose JS-04. |
-| [Stress](scripts/stress.mjs) | 20 consecutive rounds across recovery, edges, observability and storage. A hang or failure stops the run. |
-| [Independent JS probe](../footprint-rust-parity/reproduce.mjs) | Exit 1 on the pinned build. JS-01 and JS-03 reproduced. All six JS-02 modes passed. JS-04 is reported for clarification. |
+| [Stress](scripts/stress.mjs) | 20 consecutive rounds across fail-fast, recovery, edges, observability and storage. A hang or failure stops the run. An additional 100 local rounds of the nine targeted B05 tests passed on macOS with Rust 1.100.1. |
+| [Independent JS probe](../footprint-rust-parity/reproduce.mjs) | Exit 1 on 15.3.0 for JS-01 and JS-03. Exit 0 on 15.4.0. All six JS-02 modes passed on both. JS-04 is the documented branch-table behavior in [PR 322](https://github.com/footprintjs/footPrint/pull/322). |
 
-Counts overlap. The test gate checks the named supported cases and expected differences. A green run cannot establish full equivalence. The [task ledger](../footprint-rust-parity/coverage.md) lists 18 verified tasks, 44 native implementations or host decisions, and one partial task. B05 awaits the merged fork change. The standalone JS defect probe and Swift check are separate from the matrix.
+Counts overlap. The test gate checks the named supported cases and expected differences. A green run cannot establish full equivalence. The [task ledger](../footprint-rust-parity/coverage.md) lists 19 verified tasks and 44 native implementations or host decisions. The standalone JS defect probe and Swift check are separate from the matrix.
 
 ## Running locally
 
-Install a Rust toolchain with edition 2024, rustfmt and Clippy. Use Node 22 or newer with npm. From this directory, keep the shared cases next to the crate or point `FOOTPRINT_SPEC` at them. The first two commands prepare the two dependency caches. Verification uses the installed packages.
+Install a Rust toolchain with edition 2024, rustfmt and Clippy. Use Node 22 or newer with npm. From this directory, keep the shared cases next to the crate or point `FOOTPRINT_SPEC` at them. The first three commands prepare the dependencies. Verification uses the installed packages.
 
 ```sh
 cargo fetch --locked
 npm --prefix "${FOOTPRINT_SPEC:-../footprint-spec}/runners/typescript" ci --ignore-scripts
+npm --prefix scripts/b05 ci --ignore-scripts
 CASES=256 ROUNDS=20 node scripts/platform.mjs
 cargo run --release --locked --example inspection
 ```
@@ -52,6 +54,7 @@ For Rust-only checks, run `cargo test --locked` and `cargo test --locked --relea
 
 ```sh
 node ../footprint-rust-parity/reproduce.mjs --check
+node ../footprint-rust-parity/reproduce.mjs scripts/b05 --check
 ```
 
 Leave the reference lock and fixtures pinned for comparisons. For a newer npm release, install the requested version and compatible Foottrace into a separate temporary project and pass the directory containing its package.json as the first argument to the same probe.
@@ -70,8 +73,8 @@ Leave the reference lock and fixtures pinned for comparisons. For a newer npm re
 
 - **Questions.** The [matcher](src/questions.rs) follows [PR 314](https://github.com/footprintjs/footPrint/pull/314). A stable string ID has priority over the JSON payload. On re-entry, the waiting question takes the fresh answer. A previously reached question can retrieve its own reply before that happens. Every subsequent call pauses. An unmatched named question cannot take another answer. A changing unnamed prompt may use the pending reply once without retaining an ambiguous match. Use stable IDs when the identity matters.
 - **Checkpoints.** Private version 2 saves question and answer pairs. A v1 checkpoint with earlier positional answers is refused. Re-supply runtime resources and use the same inputs, policies, limits and implementation revision. Increase `Options::revision` when callbacks change. A host must claim a saved wait atomically across processes. There is no JS checkpoint interchange.
-- **Mapping.** [PR 315](https://github.com/footprintjs/footPrint/pull/315) clarified the depth rule. A top-level list follows `ArrayMerge`, a direct field list always appends and a deeper list replaces. A nested object receives a shallow merge. Normal state merge is separate.
-- **Forks.** The current Rust fail-fast path waits for workers, propagates the failure and suppresses the join. The [planned signal](FORK-STOP.md) is deferred until the JS change merges. Best effort runs every admitted branch. Sibling commits can arrive in either order.
+- **Mapping.** [PR 315](https://github.com/footprintjs/footPrint/pull/315) clarified the depth rule. A top-level list follows `ArrayMerge`, a direct field list always appends and a deeper list replaces. A nested object receives a shallow merge. Normal state merge is separate. Keep JS output mappers synchronous. The [JS-05 control](../footprint-rust-parity/footprintjs-findings.md#js-05--an-async-output-mapper-silently-drops-its-return-value) shows a dropped asynchronous return.
+- **Forks.** [Fail-fast execution](FORK-STOP.md) preserves the first failure and pre-stop writes, prevents late publication and suppresses the join. An owned callback can continue in isolation. A borrowed typed fork stays scoped. Best effort runs every admitted branch. Sibling commits can arrive in either order.
 - **Pause support.** The JS helper names four unavailable cases. Direct 15.3.0 probes saw failed lazy and per-item resume, a branch answer at the root and different error containment after resume. Rust can restore lazy children and several waiting siblings without rerunning finished ones. A lazy resolver runs again and must preserve shape. Its saved mapper seed is reused. Item fan-out rejects pauses. A synchronous `Scope::mount` inside a branch cannot suspend a nested child. Use `Flow::subflow_with` for a resumable mount.
 - **Privacy.** Mask paths, aliases and derived values before exporting a recorded view. A raw callback, checkpoint or live state can contain private data. Arbitrary aliases or free text require explicit handling. For exported values use JSON-safe numbers and stable references to application-owned objects.
 

@@ -2,21 +2,70 @@
 
 [Crate guide](README.md) · [63-task evidence](../footprint-rust-parity/coverage.md) · [FootPrintJS findings](../footprint-rust-parity/footprintjs-findings.md) · [Fail-fast behavior](FORK-STOP.md)
 
-**Tested versions.** Rust `caf7f69` (crate 0.2.0, unpublished), shared cases `3bdd9a2`, FootPrintJS 15.4.0, Foottrace 4.3.1 and Node 24.21.0. The runtime uses Serde and serde_json. The allocation probe uses a development dependency. Node runs the optional reference comparisons.
+**Tested versions.** Rust `0601662` (crate 0.2.0, unpublished), shared cases `3bdd9a2`, FootPrintJS 15.4.0, Foottrace 4.3.1 and Node 24.21.0. The runtime uses Serde and serde_json. The allocation probe uses a development dependency. Node runs the optional reference comparisons.
 
 ## G05 native matrix
 
-**All six native jobs passed.** [Private workflow run](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50997667500) at snapshot [f338e2e](https://github.com/footprintjs/footprint-rs-g05/commit/f338e2e2ba630c5bf88e0156281c79b31d58f252). Each link below opens a job log. The [saved verification summary](../footprint-rust-parity/g05-results.json) records the exact source revisions, job identifiers and common test results. The [previous verification](../footprint-rust-parity/g05-de5a0b9.json) covers the earlier implementation.
+**All six native jobs passed.** [Private workflow run](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51003656661) at snapshot [3d0f376](https://github.com/footprintjs/footprint-rs-g05/commit/3d0f376d4d62ca77c98734613b4accaeb30d2290). Each link below opens a job log. The [saved verification summary](../footprint-rust-parity/g05-results.json) records the exact source revisions, job identifiers and common test results. The [previous verification](../footprint-rust-parity/g05-caf7f69.json) covers the earlier implementation.
 
 | Runner OS | Native Rust host | Rust 1.88.0 | Rust 1.100.1 |
 | --- | --- | --- | --- |
-| Ubuntu 24.04.5 LTS | `x86_64-unknown-linux-gnu` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50997667500/job/157442942577) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50997667500/job/157442942483) |
-| Microsoft Windows Server 2025 10.0.26100 Datacenter | `x86_64-pc-windows-msvc` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50997667500/job/157442942535) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50997667500/job/157442944741) |
-| macOS 15.8.3 24H241 | `aarch64-apple-darwin` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50997667500/job/157442942068) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/50997667500/job/157442942618) |
+| Ubuntu 24.04.5 LTS | `x86_64-unknown-linux-gnu` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51003656661/job/157462515430) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51003656661/job/157462514601) |
+| Microsoft Windows Server 2025 10.0.26100 Datacenter | `x86_64-pc-windows-msvc` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51003656661/job/157462514831) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51003656661/job/157462514238) |
+| macOS 15.8.3 24H241 | `aarch64-apple-darwin` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51003656661/job/157462514777) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51003656661/job/157462514746) |
 
 Both versions also passed on a local Apple Silicon Mac running macOS 26.7.3. Local negative controls rejected a deliberately incorrect host and compiler version. Rust 1.88 is the declared minimum. The matrix tests two exact releases. Other targets and intermediate releases remain unverified.
 
 The [workflow](scripts/g05.yml) runs in a dedicated private repository on pushes to its main branch or manual dispatch. It checks a source-only snapshot, with no automatic sync from the development repositories. Its jobs install the locked dependencies, verify the native host and toolchain, then run the checks below with 256 generated cases and 20 stress rounds. Logs, the result summary and any reduced failing cases are retained as job artifacts for 14 days.
+
+## I01–I05 item recovery
+
+The [batch example](examples/item_recovery.rs) scores 1,000 inputs. Items 7, 301 and 999 require a decision. The other 997 settle before the first checkpoint. The [restart test](scripts/items.mjs) runs one native process per answer in full and delta mode. Each resumed process rebuilds one item and repeats zero scoring stages. The final process projects all 1,000 results once in input order. Rust replays every child record and Foottrace checks the parent record.
+
+| Task | Evidence |
+| --- | --- |
+| I01 · Per-item pause | [Native worker coordination](src/parallel.rs) returns all pending questions in index order. A second question for the current item is answered before the next item. No output array is published while an item is waiting. |
+| I02 · Checkpoint restore | [Private version 3](src/execution.rs) stores pending item frames, graph shapes, visits, answers and saved sibling results. Completed nested placements retain their addresses. Portable Foottrace records are unchanged. |
+| I03 · Failure and cancellation | [Nine Rust tests](tests/items.rs) cover both policies, multiple questions, retries, cancellation, limits, altered graphs, stale waits, sink closure, nested batches, repeated visits and recording off. Best effort keeps a null slot on failure. Fail-fast cancels the remaining waits and suppresses the join. |
+| I04 · Cost | The [local benchmark](#i04-local-measurements) measures computation, checkpoint handling, memory and recording overhead. |
+| I05 · Platforms | The [native matrix](#g05-native-matrix) runs the restart test in each job and includes item recovery in the stress suite. |
+
+An item factory is called again for the item being resumed. Keep it deterministic. An interrupt re-enters the requesting stage. Use a separate stage or a split `pausable` handler for work that must precede a prompt only once. Applications must claim saved waits atomically across processes and protect raw checkpoints, which can contain user data.
+
+The [36 separate JavaScript controls](../footprint-rust-parity/item-controls.mjs) cover failure precedence, a blocked sibling, and pauses before or after the split. They also check nested mounts, ordering, replay and closed logs. They do not count an interrupted item as a successful JS resume. The [H04 comparison](scripts/compatibility.mjs) checks that known limitation directly.
+
+## I04 local measurements
+
+On this Apple M5 Pro running macOS 26.7.3, recording had little effect on the median time to process 64 MiB of borrowed input. The chart stored 256 numbers in a 2,987-byte record. In the 1,000-item recovery run, recording increased the median from about 39 ms to 108 ms. Both recorded modes saved around 620 KB of checkpoint data at the largest pause. This workload mostly sets new values, so delta and full are similar.
+
+| Workload | Recording | Median ms | p95 ms | Peak RSS MiB | Record or checkpoint bytes |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 64 MiB of pixels | off | 1.643 | 1.949 | 66.66 | 0 |
+| 64 MiB of pixels | delta | 1.653 | 1.982 | 66.92 | 2987 |
+| 64 MiB of pixels | full | 1.607 | 1.737 | 66.91 | 2987 |
+| 1,000 items and 3 answers | off | 39.339 | 41.159 | 18.47 | 161770 |
+| 1,000 items and 3 answers | delta | 107.894 | 122.103 | 33.50 | 619915 |
+| 1,000 items and 3 answers | full | 107.552 | 117.147 | 34.06 | 619914 |
+
+[Raw samples](../footprint-rust-parity/i04-results.json) come from [item_bench](examples/item_bench.rs) at `0601662` in release mode on Rust 1.100.1. Each row used its own process and four workers. RSS includes setup, validation and the runtime. The hosted matrix checks correctness only.
+
+- Pixels use 256 borrowed 256 KiB slices. A typed chart sums squared intensities for each tile and checks a serial result. The 21 timings after three warm-ups exclude input setup, output checks and final serialization. Size is the serialized record.
+- Recovery timings include the first run, three saves, three loads and three resumes within one process. The 11 timings after one warm-up exclude final replay, filesystem access and process startup. Size is the largest single saved checkpoint. The separate restart test verifies process boundaries. The nearest-rank p95 for 11 samples is the slowest observation.
+- The [recording benchmark](benches/recording.rs) also measured a 1 MiB inline string at 46,338 ns with recording and a reference to externally held data at 2,518 ns. The reference case excludes fetching the bytes. The allocation probe on the smaller scalar/array workload counted 85 allocations with recording off, 103 with full and 102 with delta.
+
+To repeat the measurements on macOS with Cargo's default target directory, run
+
+```sh
+export CARGO_PROFILE_RELEASE_STRIP=none
+cargo build --release --locked --example item_bench
+for workload in pixels recovery; do
+  for mode in off delta full; do
+    /usr/bin/time -l target/release/examples/item_bench "$workload" "$mode"
+  done
+done
+cargo bench --locked --bench recording
+cargo run --release --locked --example allocations
+```
 
 ## H01–H05 release comparison
 
@@ -33,7 +82,7 @@ The [native regressions](tests/compatibility.rs) exercise the public Rust API. T
 | H04 case | FootPrintJS 15.4.0 | Native Rust | Control |
 | --- | --- | --- | --- |
 | Lazy child | Cannot find `sub/ask` on resume | Resumes and joins | Both resume an eager child |
-| Parallel items | Cannot find `each~0/ask` on resume | Rejects the pause at the attempted interrupt | The same question resumes in an eager child |
+| Parallel items | Cannot find `each~0/ask` on resume | Resumes both items and joins after the last answer | The same question resumes in an eager child |
 | Parallel branch write | Puts the resumed answer at the root | Keeps it under `runs.a` | The sibling’s write stays under `runs.b` in both |
 | Branch throws after resume | Best effort propagates `boom` and skips the join | Best effort contains the error and joins | Without a pause or with one before the fork, both join under best effort. Explicit fail-fast propagates the error in both. |
 
@@ -43,7 +92,7 @@ The [native regressions](tests/compatibility.rs) exercise the public Rust API. T
 
 | Evidence | Observed result |
 | --- | --- |
-| [Local gate](scripts/check.mjs) | Formatting and Clippy with warnings denied passed. **135 Rust checks each in debug and release**, including documentation and compile-fail examples. Zero ignored tests. 13 JS runner checks passed with zero skips. |
+| [Local gate](scripts/check.mjs) | Formatting and Clippy with warnings denied passed. **144 Rust checks each in debug and release**, including documentation and compile-fail examples. Zero ignored tests. 13 JS runner checks passed with zero skips. |
 | [B05](scripts/b05/check.mjs) | FootPrintJS 15.4.0 paired with native Rust for full and delta recording with fail-fast and best effort. All four combinations passed. Foottrace verified closure, counts and replay. |
 | [Pin](scripts/reference.mjs) | 15 JS entry points and 206 value exports by entry point, plus option defaults, type declaration digests and fixture inputs. Zod declarations are checked statically. |
 | [Common records](scripts/verify.mjs) | Rust 9/9 through the verifier and Foottrace replay. The earlier Swift 9/9 result at `292bb35` used the old pin. This matrix covers Rust. |
@@ -52,7 +101,7 @@ The [native regressions](tests/compatibility.rs) exercise the public Rust API. T
 | [Capture profiles](scripts/profiles.mjs) | 72 combinations of full, summary or disabled read and write observation, two commit encodings, two attribution settings and two nested-path settings. The driver compares the recorded subset, prefix states and readback. |
 | [Boundaries](scripts/boundaries.mjs) and [storage](tests/storage.rs) | JS and Rust entries read in both directions. Nested and repeated placements, pause legs, sink errors, incomplete records, modified writes and early joins are covered. Four JS helper limitations remain explicitly unavailable. |
 | [Generated cases](scripts/generated.mjs) | Seeds 1–256 passed. Three malformed charts rejected. Twelve approvals, twelve masked failures and twelve nested forks with a join passed. All twelve terminal-fork variants now agree with JS-04 and preserve child state. |
-| [Stress](scripts/stress.mjs) | 20 consecutive rounds across compatibility, fail-fast, recovery, edges, observability and storage. A hang or failure stops the run. |
+| [Stress](scripts/stress.mjs) | 20 consecutive rounds across items, compatibility, fail-fast, recovery, edges, observability and storage. A hang or failure stops the run. All 100 additional local rounds of the nine item tests passed on Rust 1.100.1. |
 | [Independent JS probe](../footprint-rust-parity/reproduce.mjs) | Exit 1 on 15.3.0 for JS-01 and JS-03. Exit 0 on 15.4.0. All six JS-02 modes passed on both. JS-04 is the documented branch-table behavior in [PR 322](https://github.com/footprintjs/footPrint/pull/322). |
 
 Counts overlap. The test gate checks the named supported cases and expected differences. A green run cannot establish full equivalence. The [task ledger](../footprint-rust-parity/coverage.md) lists 19 verified tasks and 44 native implementations or host decisions. The standalone JS defect probes are local checks.
@@ -92,13 +141,13 @@ Leave the reference lock and fixtures pinned for comparisons. For a newer npm re
 ## Important differences
 
 - **Questions.** The [matcher](src/questions.rs) follows [PR 314](https://github.com/footprintjs/footPrint/pull/314). A stable string ID has priority over the JSON payload. On re-entry, the waiting question takes the fresh answer. A previously reached question can retrieve its own reply before that happens. Every subsequent call pauses. An unmatched named question cannot take another answer. A changing unnamed prompt may use the pending reply once without retaining an ambiguous match. Use stable IDs when the identity matters.
-- **Checkpoints.** Private version 2 saves question and answer pairs. A v1 checkpoint with earlier positional answers is refused. Re-supply runtime resources and use the same inputs, policies, limits and implementation revision. Increase `Options::revision` when callbacks change. A host must claim a saved wait atomically across processes. There is no JS checkpoint interchange.
+- **Checkpoints.** Private version 3 stores suspended item batches. Other checkpoints use version 2. A v1 checkpoint with earlier positional answers is refused. Re-supply runtime resources and use the same inputs, policies, limits and implementation revision. Increase `Options::revision` when callbacks change. A host must claim a saved wait atomically across processes. There is no JS checkpoint interchange.
 - **Mapping.** [PR 315](https://github.com/footprintjs/footPrint/pull/315) clarified the depth rule. A top-level list follows `ArrayMerge`, a direct field list always appends and a deeper list replaces. A nested object receives a shallow merge. Normal state merge is separate. Keep JS output mappers synchronous. The [JS-05 control](../footprint-rust-parity/footprintjs-findings.md#js-05--an-async-output-mapper-silently-drops-its-return-value) shows a dropped asynchronous return.
 - **Forks.** [Fail-fast execution](FORK-STOP.md) preserves the first failure and pre-stop writes, prevents late publication and suppresses the join. An owned callback can continue in isolation. A borrowed typed fork stays scoped. Best effort runs every admitted branch. Sibling commits can arrive in either order.
-- **Pause support.** The JS helper names four unavailable cases. The [H04 controls](#h01h05-release-comparison) reproduce all four on 15.4.0. Rust can restore lazy children and several waiting siblings without rerunning finished ones. A lazy resolver runs again and must preserve shape. Its saved mapper seed is reused. Item fan-out rejects pauses. A synchronous `Scope::mount` inside a branch cannot suspend a nested child. Use `Flow::subflow_with` for a resumable mount.
+- **Pause support.** The JS helper names four unavailable cases. The [H04 controls](#h01h05-release-comparison) reproduce all four on 15.4.0. Rust can restore lazy children and several waiting siblings without rerunning finished ones. A lazy resolver runs again and must preserve shape. Its saved mapper seed is reused. Item batches resume the lowest waiting index and skip finished siblings. A synchronous `Scope::mount` inside a branch cannot suspend a nested child. Use `Flow::subflow_with` for a resumable mount.
 - **Privacy.** Mask paths, aliases and derived values before exporting a recorded view. A raw callback, checkpoint or live state can contain private data. Arbitrary aliases or free text require explicit handling. For exported values use JSON-safe numbers and stable references to application-owned objects.
 
-## Local measurements
+## Earlier local measurements
 
 The measurements below are from the earlier local Rust build `4087a77` on macOS 26.7.3 arm64 with Rust 1.100.1. The hosted jobs verify correctness only.
 
@@ -116,7 +165,7 @@ Peak RSS includes each process and its runtime. JS recording-off was not measure
 
 The [recording benchmark](benches/recording.rs) alternates order and reports the median of 11 batches after warm-up. Each timing cell shows recording off and on in nanoseconds. The comparison column preserves the numbers previously recorded at `1b17425`.
 
-| Workload | Earlier off / on | Current off / on | Record bytes |
+| Workload | Earlier off / on | `4087a77` off / on | Record bytes |
 | --- | ---: | ---: | ---: |
 | Typed chart, three stages | 1,958 / 4,902 | 1,977 / 4,164 | 393 |
 | Typed chart, borrowed 1 MiB | 1,131 / 2,339 | 1,240 / 2,161 | 193 |

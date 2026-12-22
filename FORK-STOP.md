@@ -1,6 +1,6 @@
 # B05 · Fail-fast execution in Rust
 
-[FootPrintJS PR 319](https://github.com/footprintjs/footPrint/pull/319) merged on 22 December 2026 UTC. The [paired regression](scripts/b05/check.mjs) compares the published 15.4.0 build and Foottrace 4.2.0 with the [Rust example](examples/fail_fast.rs). The broader shared suite keeps its original 15.3.0 pin.
+[FootPrintJS PR 319](https://github.com/footprintjs/footPrint/pull/319) merged on 22 December 2026 UTC. The [paired regression](scripts/b05/check.mjs) compares the published 15.4.0 build and Foottrace 4.3.1 with the [Rust example](examples/fail_fast.rs). The paired check and shared suite use the same locked installation.
 
 ## What a caller observes
 
@@ -35,7 +35,7 @@ From the crate directory, with Rust and Node dependencies installed as in [the v
 cargo test --locked --test recovery failed_fork_is_settled_before_close
 cargo test --locked --test fail_fast
 node scripts/b05/check.mjs
-node ../footprint-rust-parity/reproduce.mjs scripts/b05 --check
+node ../footprint-rust-parity/reproduce.mjs --check
 ```
 
 The [recovery regression](tests/recovery.rs) holds one callback until the caller has observed failure, then checks both branch orders, redaction, stream closure and log stability. The [additional tests](tests/fail_fast.rs) cover nested dynamic mounts, selectors, per-item work, queued jobs, pauses, retries, run cancellation and already completed branches. The paired check verifies both encodings with both policies, including replay through Foottrace.

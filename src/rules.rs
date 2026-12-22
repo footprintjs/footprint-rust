@@ -152,13 +152,22 @@ fn evaluate(s: &mut Scope<'_>, rules: &[Rule], first: bool) -> (Vec<String>, Vec
     (matches, evidence)
 }
 
+impl Scope<'_> {
+    // A rule can return an ID with no corresponding branch. Wait for
+    // dispatch before attributing the executed path to a rule.
+    fn report_decision(&mut self, event: Value) {
+        if self.resolving {
+            self.decision = Some(event);
+        } else {
+            self.ctx.emit(crate::EventKind::Decision, event);
+        }
+    }
+}
+
 pub fn decide(s: &mut Scope<'_>, rules: &[Rule], fallback: &str) -> Result<String> {
     let (mut selected, evidence) = evaluate(s, rules, true);
     let chosen = selected.pop().unwrap_or_else(|| fallback.into());
-    s.ctx.emit(
-        crate::EventKind::Decision,
-        json!({"rules":evidence,"chosen":chosen,"default":fallback}),
-    );
+    s.report_decision(json!({"rules":evidence,"chosen":chosen,"default":fallback}));
     Ok(chosen)
 }
 pub fn select(s: &mut Scope<'_>, rules: &[Rule]) -> Result<Vec<String>> {
@@ -249,7 +258,10 @@ impl Decision {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let winner = rules.iter().find(|r| r["matched"] == true);
+        let fell_back = self.evidence["fellBack"] == true;
+        let winner = rules
+            .last()
+            .filter(|r| !fell_back && r["matched"] == true && r["branch"] == self.branch);
         let mut out = json!({"strategy":self.branch,"by":"default"});
         if let Some(r) = winner {
             out["by"] = json!("rule");
@@ -257,6 +269,8 @@ impl Decision {
             if r.get("label").is_some() {
                 out["label"] = r["label"].clone()
             }
+        } else if !fell_back && let Some(label) = self.evidence["defaultLabel"].as_str() {
+            out["label"] = json!(label);
         }
         let mut reads = Vec::new();
         for row in rules.iter().filter(|r| winner.is_none_or(|w| w == *r)) {
@@ -346,8 +360,7 @@ pub fn decide_by(
             break;
         }
     }
-    scope.ctx.emit(
-        crate::EventKind::Decision,
+    scope.report_decision(
         json!({"rules":evidence,"chosen":selected,"default":fallback,"defaultLabel":label}),
     );
     Ok(selected.into())

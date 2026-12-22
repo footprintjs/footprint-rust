@@ -185,7 +185,10 @@ for (let seed = 1; seed <= 12; seed++) {
   const terminalJs = await execute(nested);
   const terminalRs = nativeNested();
   assert.equal(terminalJs.state.x, undefined);
-  assert.equal(terminalRs.state.x, input);
+  assert.deepEqual(json(terminalJs.state),terminalRs.state);
+  assert.deepEqual(json(terminalJs.children.outer.state),terminalRs.children.outer.state);
+  assert.equal(terminalRs.children.outer.state.x,input);
+  assert.deepEqual(json(trace.stateAt(terminalRs.record, terminalRs.record.commitLog.length-1).state),terminalRs.state);
   nested[1].subflow.push({ id: 'end', ops: [] });
   const nestedJs = await execute(nested);
   const nestedRs = nativeNested();
@@ -193,7 +196,7 @@ for (let seed = 1; seed <= 12; seed++) {
   assert.deepEqual(json(nestedJs.children.outer.state), nestedRs.children.outer.state);
 }
 console.log('PASS 12 masked failures, 12 generated approvals and 12 nested forks with an explicit join');
-console.log('KNOWN DIFFERENCE terminal fork output mapper across 12 inputs');
+console.log('PASS 12 terminal fork output mappers and child state controls');
 const seen = new Set();
 const cases = Number(process.env.CASES ?? 64);
 assert.ok(Number.isSafeInteger(cases) && cases >= 64);

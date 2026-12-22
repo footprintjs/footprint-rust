@@ -26,7 +26,7 @@ for (const extra of [[], ['--release']]) {
   assert.ok(counts.length);
   assert.ok(counts.every(([, , ...rest]) => rest.every((x) => Number(x) === 0)));
   const total = counts.reduce((n, m) => n + Number(m[1]), 0);
-  assert.ok(total >= 126, 'Rust test inventory shrank');
+  assert.ok(total >= 135, 'Rust test inventory shrank');
   console.log('PASS', total, 'Rust checks', extra.length ? 'release' : 'debug');
 }
 const upstream = run(process.execPath, ['--test', '--test-reporter=tap', '*.test.mjs'], runner);
@@ -38,11 +38,18 @@ for (const [name, pattern] of [
   ['parity', /23\/23 live/],
   ['scenarios', /11 scenarios, 1 documented/],
   ['profiles', /PASS 72 capture/],
-  ['boundaries', /Observed four/],
+  ['boundaries', /PASS four JS helper exclusions/],
+  ['compatibility', /PASS H04 20 direct probes/],
   ['generated', /PASS generated/],
 ]) {
   const result = run(process.execPath, ['scripts/' + name + '.mjs']);
   assert.match(result, pattern);
+  if (name === 'compatibility') {
+    assert.match(result, /PASS H02 8 decision/);
+    assert.match(result, /PASS H02 12 absent-read/);
+    assert.match(result, /PASS H03 12 terminal/);
+  }
+  if (name === 'generated') assert.match(result, /PASS 12 terminal fork output mappers/);
   assert.equal((result.match(/^UNAVAILABLE /gm) ?? []).length, name === 'boundaries' ? 4 : 0);
 }
 console.log('PASS pinned local verification. Known JS defects are reported separately.');

@@ -17,6 +17,8 @@ pub(crate) struct Frame {
     pub address: String,
     pub placement: Option<Placement>,
     pub waits: VecDeque<BranchWait>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_results: Option<State>,
     pub placements: BTreeMap<String, String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -228,6 +230,8 @@ pub(crate) struct Machine {
     pub answer: Option<crate::questions::Answered>,
     pub answers: Vec<crate::questions::Answered>,
     pub current: String,
+    // Only the last executed fork or selector can supply mapper input.
+    pub branch_results: Option<State>,
     // The coordinator assigns occurrence IDs before dispatching any workers.
     control: Option<(String, &'static str, usize)>,
 }
@@ -243,6 +247,7 @@ impl Machine {
             answer: None,
             answers: Vec::new(),
             current: "root".into(),
+            branch_results: None,
             control: None,
         }
     }
@@ -335,6 +340,7 @@ impl Machine {
                 address,
                 placement: None,
                 waits: Default::default(),
+                branch_results: self.branch_results.take(),
             });
         }
     }

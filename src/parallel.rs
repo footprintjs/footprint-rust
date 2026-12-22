@@ -125,6 +125,10 @@ impl Run {
         self.state = Arc::unwrap_or_clone(parent);
         let completed = completed?;
         let failed = policy == FailurePolicy::FailFast && completed.iter().any(|t| t.2.is_err());
+        // A mapper sees dispatch results, never the branch's private state.
+        // Keep IDs qualified even when the state uses local branch names.
+        let mut table =
+            (!prefix.is_empty()).then(|| m.branch_results.get_or_insert_with(State::new));
         let mut pending_waits = Vec::new();
         let mut first_failure = None;
         for (name, ctx, result, mut pending) in completed {
@@ -132,6 +136,16 @@ impl Run {
             if failed {
                 active.remove(&ctx.id);
                 pending.question = None;
+            }
+            if let Some(table) = table.as_mut()
+                && pending.question.is_none()
+            {
+                let id = format!("{prefix}{name}");
+                let mut entry = json!({"id":id,"isError":result.is_err()});
+                if result.is_err() {
+                    entry["result"] = json!({});
+                }
+                table.insert(id, entry);
             }
             if let Some(question) = pending.question.take() {
                 m.answers = std::mem::take(&mut pending.prior);

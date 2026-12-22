@@ -41,6 +41,8 @@ impl Mapping {
         self.before = Some(Box::new(f));
         self
     }
+    /// Receives the child state after a sequential stage, or a table keyed
+    /// by qualified branch ID after a terminal fork or selector.
     pub fn output(
         mut self,
         f: impl Fn(&State, &mut Scope<'_>) -> Result<State> + Send + Sync + 'static,
@@ -88,11 +90,24 @@ impl Mapping {
         }
         Ok(())
     }
-    pub(crate) fn apply(&self, id: &str, inner: &State, parent: &mut Scope<'_>) -> Result<()> {
+    pub(crate) fn apply(
+        &self,
+        id: &str,
+        state: &State,
+        table: Option<&State>,
+        parent: &mut Scope<'_>,
+    ) -> Result<()> {
+        let inner = table.unwrap_or(state);
         for (dest, src) in &self.output {
-            let v = inner
-                .get(src)
-                .ok_or_else(|| Error(format!("missing output {src} from {id}")))?;
+            let Some(v) = inner.get(src) else {
+                if table.is_some() {
+                    // A field mapping explicitly returns this absent field.
+                    // Represent JS undefined with a replayable deletion.
+                    parent.delete(dest)?;
+                    continue;
+                }
+                return Err(Error(format!("missing output {src} from {id}")));
+            };
             parent.alias(src, dest);
             parent.map_field(dest, v.clone(), self.arrays)?;
         }
@@ -185,7 +200,7 @@ impl Scope<'_> {
         }
         result?;
         self.ctx.check()?;
-        mapping.apply(id, &child.state, self)?;
+        mapping.apply(id, &child.state, worker.branch_results.as_ref(), self)?;
         if mapping.require_commit
             && self
                 .pending

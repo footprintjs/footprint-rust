@@ -146,6 +146,13 @@ level below the returned object gets a shallow merge. `Mapping::settled()`
 requires a recorded parent change before continuation. `dynamic_subflow`
 resolves a native child graph at runtime. A branch can call `Scope::mount`
 to run a child synchronously. Use a sequential mount for a pausable child.
+A child ending in a fork or selector gives the output mapper a table of
+qualified branch IDs, including an empty table for no selection. Each result
+has `id` and `isError`. A failed best-effort branch also has an empty JSON
+`result` object. A field pair naming a missing table entry removes its
+destination. Add a final sequential stage to map from child state instead.
+The full child state remains available through `run.children`.
+
 `parallel_for_each` caps admitted items. `Options::max_concurrency` bounds
 workers per fan-out. Nested fan-outs have their own worker sets.
 
@@ -167,6 +174,16 @@ idempotency across independent runs. Deadlines are cooperative. Poll
 `Context::check` during long CPU work and configure timeouts on blocking I/O.
 
 ## Inspect a run
+
+When a decider returns an unknown branch ID, its decision event identifies
+the actual default path with `fellBack` and a bounded `returned` value.
+A rule that explicitly selects a valid default branch retains its label.
+
+Use `executor.journal.witness().absent_reads(&run.record, "join#3")?` to
+inspect unsuccessful lookups for a recorded occurrence. Use its own run's
+record. A present JSON null counts as a value. Missing or withheld evidence
+can produce `None`. This query uses captured reads, separate from per-write
+read prefixes. It can also point to values under a fork namespace.
 
 For a single run, `Witness::controls("inc#5")` returns the decision, selector
 or loop edges that led directly to that occurrence. The same query works on
@@ -221,7 +238,6 @@ The live comparisons also need Node.js 22 or later and npm.
 ```sh
 npm --prefix "${FOOTPRINT_SPEC:-../footprint-spec}/runners/typescript" ci --ignore-scripts
 npm --prefix "${FOOTPRINT_SPEC:-../footprint-spec}/runners/typescript" test
-npm --prefix scripts/b05 ci --ignore-scripts
 cargo fetch --locked
 node scripts/check.mjs
 node scripts/stress.mjs

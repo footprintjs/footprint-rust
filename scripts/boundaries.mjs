@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readFileSync } from 'node:fs';
 const { verify } = await import(pathToFileURL(join(runner, 'verify.mjs')));
-const { flowChart, FlowChartExecutor, interrupt } = js;
+const { flowChart, FlowChartExecutor } = js;
 checkPin();
 const native = binary('scenario'),
   read = binary('readback');
@@ -273,89 +273,6 @@ for (const [limitation, reason] of Object.entries(testing.PAUSE_LIMITATIONS)) {
   );
   console.log('UNAVAILABLE', limitation, reason);
 }
-const child = () =>
-  flowChart(
-    'ask',
-    (s) => {
-      s.answer = interrupt(s, { reason: 'q' });
-    },
-    'ask'
-  ).build();
-for (const kind of ['items', 'lazy', 'branch', 'resumed']) {
-  let f = seed();
-  if (kind === 'lazy')
-    f = f.addLazySubFlowChartNext('sub', child, 'sub', {
-      outputMapper: (s) => ({ answer: s.answer }),
-    });
-  if (kind === 'items')
-    f = f.addParallelForEach('each', 'each', {
-      items: () => [1, 2],
-      maxBranches: 2,
-      into: 'out',
-      branch: child,
-    });
-  if (kind === 'branch')
-    f = f.addListOfFunction([
-      {
-        name: 'a',
-        id: 'a',
-        fn: (s) => {
-          s.answer = interrupt(s, { reason: 'q' });
-        },
-      },
-      {
-        name: 'b',
-        id: 'b',
-        fn: (s) => {
-          s.done = true;
-        },
-      },
-    ]);
-  if (kind === 'resumed')
-    f = f
-      .addFunction(
-        'pause',
-        (s) => {
-          s.answer = interrupt(s, { reason: 'q' });
-        },
-        'pause'
-      )
-      .addListOfFunction([
-        {
-          name: 'a',
-          id: 'a',
-          fn: () => {
-            throw Error('first');
-          },
-        },
-        {
-          name: 'b',
-          id: 'b',
-          fn: (s) => {
-            s.done = true;
-          },
-        },
-      ]);
-  const e = new FlowChartExecutor(
-    f
-      .addFunction(
-        'join',
-        (s) => {
-          s.joined = true;
-        },
-        'join'
-      )
-      .build()
-  );
-  await e.run({});
-  assert.ok(e.isPaused());
-  const resume = () => quiet(() => e.resume(e.getCheckpoint(), 'yes'));
-  if (['lazy', 'items'].includes(kind)) await assert.rejects(resume(), /not found/);
-  else {
-    await resume();
-    const s = e.getSnapshot().sharedState;
-    assert.equal(s.answer, 'yes');
-    assert.ok(s.joined && s.runs.b.done);
-  }
-}
-console.log('Observed four native JS pause probes');
+// The direct live and restored-arm checks run in compatibility.mjs.
+assert.equal(Object.keys(testing.PAUSE_LIMITATIONS).length, 4);
+console.log('PASS four JS helper exclusions');

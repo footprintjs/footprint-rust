@@ -1,13 +1,11 @@
-// Compare with the first published JS-03 fix without moving the shared suite's pin.
+// Compare both policies and encodings against the shared release pin.
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
-import { binary, json } from '../reference.mjs';
-const require = createRequire(import.meta.url);
+import { binary, json, reference as require } from '../reference.mjs';
 const { flowChart, FlowChartExecutor } = require('footprintjs');
 const { memorySink } = require('foottrace/write');
 const { readStoredRecord, stateAt } = require('foottrace');
 assert.equal(require('footprintjs/package.json').version, '15.4.0');
-assert.equal(require('foottrace/package.json').version, '4.2.0');
+assert.equal(require('foottrace/package.json').version, '4.3.1');
 const native = binary('fail_fast');
 
 async function reference(fast, mode) {

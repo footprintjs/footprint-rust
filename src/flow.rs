@@ -706,6 +706,7 @@ impl Flow {
         if depth > m.root.options.max_depth {
             return Err(Error("subflow depth exceeded".into()));
         }
+        m.branch_results = None;
         let mut pc = 0;
         let mut resume = None;
         let mut placement = None;
@@ -732,11 +733,16 @@ impl Flow {
                 }
             }
             waits = frame.waits;
+            m.branch_results = frame.branch_results;
             placement = frame.placement;
             resume = Some(frame.address)
         }
         while let Some(step) = self.steps.get(pc) {
             m.root.check()?;
+            // On resume, the frame already contains finished sibling results.
+            if resume.is_none() {
+                m.branch_results = None;
+            }
             match step {
                 Step::Stage(s) => {
                     if let Some(address) = resume.take() {
@@ -786,13 +792,45 @@ impl Flow {
                             .ok_or_else(|| Error("unknown waiting branch".into()))?
                     } else {
                         let ctx = m.next(prefix, id)?;
-                        let choice = run.invoke(&ctx, choose)?;
+                        let (choice, evidence) = run.invoke(&ctx, |scope| {
+                            scope.resolving = true;
+                            let choice = choose(scope)?;
+                            Ok((choice, scope.decision.take()))
+                        })?;
                         let s = branches
                             .iter()
                             .find(|s| s.id == choice)
                             .or_else(|| branches.iter().find(|s| Some(&s.id) == fallback.as_ref()))
                             .ok_or_else(|| Error(format!("unknown branch {choice} at {id}")))?;
-                        ctx.emit(crate::EventKind::Branch, json!({"selected":s.id}));
+                        let mut dispatch = json!({"selected":s.id});
+                        let mut decision = evidence.unwrap_or_else(|| json!({}));
+                        decision["chosen"] = json!(s.id);
+                        if s.id != choice {
+                            // A dynamic return can contain application data.
+                            let returned = if ctx.hidden().is_empty() {
+                                choice.chars().take(128).collect::<String>()
+                            } else {
+                                "REDACTED".into()
+                            };
+                            for event in [&mut decision, &mut dispatch] {
+                                event["fellBack"] = json!(true);
+                                event["returned"] = json!(returned);
+                            }
+                            decision.as_object_mut().unwrap().remove("defaultLabel");
+                        } else if let Some(winner) =
+                            decision["rules"].as_array().and_then(|rows| rows.last())
+                            && winner["matched"] == true
+                            && winner["branch"] == s.id
+                        {
+                            if let Some(label) = winner.get("label").cloned() {
+                                decision["ruleLabel"] = label;
+                            }
+                            decision.as_object_mut().unwrap().remove("defaultLabel");
+                        }
+                        if decision.get("rules").is_some() || s.id != choice {
+                            ctx.emit(crate::EventKind::Decision, decision);
+                        }
+                        ctx.emit(crate::EventKind::Branch, dispatch);
                         m.controls("decision", 1);
                         for other in branches.iter().filter(|b| b.id != s.id) {
                             other.skipped(&ctx, false)
@@ -1015,7 +1053,8 @@ impl Flow {
                         return Ok(());
                     }
                     ctx.check()?;
-                    mapping.apply(id, &inner.state, &mut parent)?;
+                    let table = m.branch_results.take();
+                    mapping.apply(id, &inner.state, table.as_ref(), &mut parent)?;
                     let pending = parent.finish();
                     if ctx.options.capture.handoffs {
                         ctx.emit(crate::EventKind::Handoff,json!({"direction":"out","child":ctx.id,"mapping":mapping.describe(),"writes":pending.bundle.as_ref().map(|b|b.trace.iter().map(|t|&t.path).collect::<Vec<_>>())}))

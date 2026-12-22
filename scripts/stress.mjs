@@ -2,7 +2,7 @@
 import { execFileSync } from 'node:child_process';
 import { root } from './reference.mjs';
 const rounds = Number(process.env.ROUNDS ?? 20);
-const tests = ['fail_fast', 'recovery', 'edges', 'observability', 'storage'];
+const tests = ['compatibility', 'fail_fast', 'recovery', 'edges', 'observability', 'storage'];
 const build = execFileSync(
   'cargo',
   [

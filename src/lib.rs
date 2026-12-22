@@ -9,7 +9,10 @@ pub use policy::{Capture, Encoding, Protection, Retention};
 mod chart;
 pub use chart::{Chart, Execution};
 mod evidence;
-pub use evidence::{BranchSegment, Component, ControlLink, Evidence, Inspection, WriterStatus};
+pub use evidence::{
+    AbsentReads, BranchSegment, Component, ControlLink, Evidence, Inspection, ReadLocation,
+    WriterStatus,
+};
 mod views;
 pub use views::{Depth, History, Hub, Narrative, Quality, Story, Summary, Window, Witness};
 mod observer;

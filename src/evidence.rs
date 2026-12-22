@@ -232,3 +232,135 @@ impl Witness {
         })
     }
 }
+
+/// Value-free evidence from the final reads in one recorded occurrence.
+/// A key may be absent at the root and present in a fork's namespace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AbsentReads {
+    pub keys: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub elsewhere: Vec<ReadLocation>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub more_elsewhere: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ReadLocation {
+    pub key: String,
+    pub path: String,
+    pub writer: String,
+}
+
+impl Witness {
+    /// Use the corresponding run's record. A read prefix alone cannot say
+    /// whether a lookup succeeded. Incomplete or withheld evidence yields None.
+    pub fn absent_reads(
+        &self,
+        record: &crate::Record,
+        occurrence: &str,
+    ) -> Result<Option<AbsentReads>> {
+        if self.omitted != 0 || !self.quality().closed {
+            return Ok(None);
+        }
+        let Some(index) = record
+            .commit_log
+            .iter()
+            .position(|b| b.runtime_stage_id == occurrence)
+        else {
+            return Ok(None);
+        };
+        let mut events = self.events.iter().collect::<Vec<_>>();
+        events.sort_unstable_by_key(|e| e.sequence);
+        if events
+            .iter()
+            .enumerate()
+            .any(|(i, e)| e.sequence != i || matches!(e.kind, K::Gap | K::Truncated))
+        {
+            return Ok(None);
+        }
+        let mut missing = std::collections::BTreeSet::new();
+        for event in events
+            .into_iter()
+            .filter(|e| e.runtime_stage_id == occurrence)
+        {
+            if event.kind == K::Attempt
+                && event.data["kind"] == "stage"
+                && event.data["next"] == "retry"
+            {
+                missing.clear();
+            }
+            if event.kind != K::Read {
+                continue;
+            }
+            let Some(key) = event.data["key"].as_str() else {
+                return Ok(None);
+            };
+            if event.data["present"] == false && event.data["observation"] != "REDACTED" {
+                missing.insert(key);
+            } else {
+                missing.remove(key);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(None);
+        }
+        let before = record.after(index)?;
+        let mut result = AbsentReads {
+            keys: Vec::new(),
+            elsewhere: Vec::new(),
+            more_elsewhere: Vec::new(),
+        };
+        for key in missing {
+            // A step that cleared its own value may have read it earlier.
+            if before.contains_key(key)
+                || record.commit_log[index]
+                    .trace
+                    .iter()
+                    .any(|w| w.path == key && w.verb == crate::Verb::Delete)
+            {
+                continue;
+            }
+            result.keys.push(key.to_owned());
+            let prior = &record.commit_log[..index];
+            if prior.iter().any(|b| b.trace.iter().any(|w| w.path == key)) {
+                continue;
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            let mut found = 0;
+            'prior: for b in prior.iter().rev() {
+                for row in &b.trace {
+                    let Some((_, leaf)) = row.path.rsplit_once('\u{1f}') else {
+                        continue;
+                    };
+                    if leaf != key
+                        || !seen.insert(&row.path)
+                        || row.verb == crate::Verb::Delete
+                        || b.redacted_paths.contains(&row.path)
+                    {
+                        continue;
+                    }
+                    let mut parts = row.path.split('\u{1f}');
+                    if before
+                        .get(parts.next().unwrap())
+                        .and_then(|root| crate::scope::descend(root, parts))
+                        .is_none()
+                    {
+                        continue;
+                    }
+                    if found == 3 {
+                        result.more_elsewhere.push(key.into());
+                        break 'prior;
+                    }
+                    result.elsewhere.push(ReadLocation {
+                        key: key.into(),
+                        path: row.path.clone(),
+                        writer: b.runtime_stage_id.clone(),
+                    });
+                    found += 1;
+                }
+            }
+        }
+        Ok((!result.keys.is_empty()).then_some(result))
+    }
+}

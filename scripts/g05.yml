@@ -47,9 +47,6 @@ jobs:
       - name: Install pinned JS comparison packages
         working-directory: footprint-spec/runners/typescript
         run: npm ci --ignore-scripts --no-fund --no-audit
-      - name: Install B05 regression reference
-        working-directory: footprint-rs/scripts/b05
-        run: npm ci --ignore-scripts --no-fund --no-audit
       - name: Verify host, build, replay, compare and stress
         working-directory: footprint-rs
         run: node scripts/platform.mjs

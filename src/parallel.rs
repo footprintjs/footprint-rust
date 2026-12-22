@@ -282,7 +282,7 @@ impl Run {
         mut pending: crate::scope::Pending,
     ) -> Result<()> {
         for (id, r) in pending.children.drain(..) {
-            self.keep_child(&id, r)
+            self.attach_child(ctx, &id, r)?
         }
         if let Some(bundle) = pending.apply_branch(&mut self.state, name)? {
             if !ctx.options.observers.is_empty() {
@@ -293,6 +293,8 @@ impl Run {
             }
             self.save_bundle(ctx, bundle)?;
             self.phase(ctx, Phase::Repeat)?
+        } else {
+            self.save_unrecorded(ctx)?;
         }
         Ok(())
     }

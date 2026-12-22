@@ -1074,7 +1074,7 @@ impl Flow {
                         return Err(Error(format!("no recorded settlement for {id}")));
                     }
                     inner.placement = Some(ctx.id.clone());
-                    run.keep_child(id, inner);
+                    run.attach_child(&ctx, id, inner)?;
                     run.commit(&ctx, pending)?;
                     run.phase(&ctx, Phase::Exit)?;
                 }
@@ -1139,7 +1139,7 @@ impl Flow {
                     if let Err(error) = result {
                         let pending = scope.finish();
                         for (name, child) in fan.children {
-                            run.keep_child(&name, child);
+                            run.attach_child(&ctx, &name, child)?;
                         }
                         if *policy == FailurePolicy::FailFast && ctx.check().is_ok() {
                             run.commit(&ctx, pending)?;
@@ -1149,7 +1149,7 @@ impl Flow {
                     if batch.next().is_some() {
                         batch.reads = scope.reads;
                         for (name, child) in fan.children {
-                            run.keep_child(&name, child);
+                            run.attach_child(&ctx, &name, child)?;
                         }
                         batch.suspend(m, pc, run, ctx.id);
                         return Ok(());
@@ -1182,7 +1182,7 @@ impl Flow {
                         b.began_at = Some(batch.began_at);
                     }
                     for (name, child) in fan.children {
-                        run.keep_child(&name, child)
+                        run.attach_child(&ctx, &name, child)?
                     }
                     run.commit(&ctx, pending)?;
                 }

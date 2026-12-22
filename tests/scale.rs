@@ -216,3 +216,48 @@ fn best_effort_keeps_order_across_failed_and_waiting_items() -> Result<()> {
     assert_eq!(run.record.replay()?, run.state);
     Ok(())
 }
+
+#[test]
+fn stopped_items_keep_children_finished_before_a_pause_or_failure() {
+    // Both items commit a child before the first pauses and the second fails.
+    for recording in [true, false] {
+        let f = Flow::new()
+            .stage("load", |s| s.set("xs", json!([0, 1])))
+            .parallel_for_each("each", "xs", "out", 2, FailurePolicy::FailFast, |_, i| {
+                Ok(Flow::new()
+                    .subflow(
+                        "inner",
+                        Flow::new().stage("score", move |s| s.set("value", 50 + i)),
+                        &[],
+                        &[("result", "value")],
+                    )
+                    .stage("wait", move |s| {
+                        if i == 0 {
+                            s.interrupt("ask")?;
+                            Ok(())
+                        } else {
+                            Err(Error("stop".into()))
+                        }
+                    }))
+            });
+        let mut e = f.executor(Options {
+            recording,
+            max_concurrency: 1,
+            ..Options::default()
+        });
+        assert_eq!(e.run().unwrap_err().0, "stop");
+        let r = e.snapshot().unwrap();
+        for i in [0, 1] {
+            let item = &r.children[&format!("each~{i}")];
+            let inner = item
+                .children
+                .get("inner")
+                .expect("completed child lost before item settled");
+            assert_eq!(inner.state["value"], 50 + i);
+            assert_eq!(item.state["result"], 50 + i);
+            if recording {
+                assert_eq!(inner.state, inner.record.replay().unwrap());
+            }
+        }
+    }
+}

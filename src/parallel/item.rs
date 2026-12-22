@@ -229,3 +229,34 @@ impl Job {
         )
     }
 }
+
+// A sibling can stop this item after an inner child commits but before
+// execute() returns. Retain that child with the in-flight state as well.
+impl Run {
+    pub(crate) fn attach_child(&mut self, ctx: &Context, name: &str, child: Run) -> Result<()> {
+        if let Some(slot) = &ctx.progress {
+            ctx.publish(|| {
+                if let Some(item) = &mut slot.lock().unwrap().item {
+                    item.keep_child(name, child.clone());
+                }
+            })?;
+        }
+        self.keep_child(name, child);
+        Ok(())
+    }
+
+    // With recording disabled there is no bundle to advance the saved state.
+    // Keep prior writes even when the next stage resets its pending changes.
+    pub(crate) fn save_unrecorded(&self, ctx: &Context) -> Result<()> {
+        if let Some(slot) = &ctx.progress {
+            ctx.publish(|| {
+                let mut progress = slot.lock().unwrap();
+                if let Some(item) = &mut progress.item {
+                    item.state.clone_from(&self.state);
+                    progress.pending = None;
+                }
+            })?;
+        }
+        Ok(())
+    }
+}

@@ -2,21 +2,58 @@
 
 [Crate guide](README.md) · [63-task evidence](../footprint-rust-parity/coverage.md) · [FootPrintJS findings](../footprint-rust-parity/footprintjs-findings.md) · [Fail-fast behavior](FORK-STOP.md)
 
-**Tested versions.** Rust `0601662` (crate 0.2.0, unpublished), shared cases `3bdd9a2`, FootPrintJS 15.4.0, Foottrace 4.3.1 and Node 24.21.0. The runtime uses Serde and serde_json. The allocation probe uses a development dependency. Node runs the optional reference comparisons.
+**Tested versions.** Rust `2e65dc7` (crate 0.2.0, unpublished), shared cases `3bdd9a2`, FootPrintJS 15.4.0, Foottrace 4.3.1 and Node 24.21.0. The runtime uses Serde and serde_json. The allocation probe uses a development dependency. Node runs the optional reference comparisons.
 
 ## G05 native matrix
 
-**All six native jobs passed.** [Private workflow run](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51003656661) at snapshot [3d0f376](https://github.com/footprintjs/footprint-rs-g05/commit/3d0f376d4d62ca77c98734613b4accaeb30d2290). Each link below opens a job log. The [saved verification summary](../footprint-rust-parity/g05-results.json) records the exact source revisions, job identifiers and common test results. The [previous verification](../footprint-rust-parity/g05-caf7f69.json) covers the earlier implementation.
+**All six native jobs passed.** [Private workflow run](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51085628575) at snapshot [feed32f](https://github.com/footprintjs/footprint-rs-g05/commit/feed32fe47114338792157814e0936a6f3cb18a6). Each link below opens a job log. The [saved verification summary](../footprint-rust-parity/g05-results.json) records the exact source revisions, job identifiers and common test results. The [previous verification](../footprint-rust-parity/g05-0601662.json) covers the earlier implementation.
 
 | Runner OS | Native Rust host | Rust 1.88.0 | Rust 1.100.1 |
 | --- | --- | --- | --- |
-| Ubuntu 24.04.5 LTS | `x86_64-unknown-linux-gnu` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51003656661/job/157462515430) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51003656661/job/157462514601) |
-| Microsoft Windows Server 2025 10.0.26100 Datacenter | `x86_64-pc-windows-msvc` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51003656661/job/157462514831) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51003656661/job/157462514238) |
-| macOS 15.8.3 24H241 | `aarch64-apple-darwin` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51003656661/job/157462514777) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51003656661/job/157462514746) |
+| Ubuntu 24.04.5 LTS | `x86_64-unknown-linux-gnu` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51085628575/job/157741966334) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51085628575/job/157741966425) |
+| Microsoft Windows Server 2025 10.0.26100 Datacenter | `x86_64-pc-windows-msvc` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51085628575/job/157741966945) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51085628575/job/157741965908) |
+| macOS 15.8.3 24H241 | `aarch64-apple-darwin` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51085628575/job/157741966703) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51085628575/job/157741966873) |
 
 Both versions also passed on a local Apple Silicon Mac running macOS 26.7.3. Local negative controls rejected a deliberately incorrect host and compiler version. Rust 1.88 is the declared minimum. The matrix tests two exact releases. Other targets and intermediate releases remain unverified.
 
 The [workflow](scripts/g05.yml) runs in a dedicated private repository on pushes to its main branch or manual dispatch. It checks a source-only snapshot, with no automatic sync from the development repositories. Its jobs install the locked dependencies, verify the native host and toolchain, then run the checks below with 256 generated cases and 20 stress rounds. Logs, the result summary and any reduced failing cases are retained as job artifacts for 14 days.
+
+## J checkpoint performance
+
+On this Mac, the median time to start a 1,000-item batch and handle three saved approvals fell from **51.233 ms to 21.210 ms** with delta recording and the existing API. Reusing a buffer and calling `resume_saved` took **18.674 ms**. The largest delta checkpoint remained 619,915 bytes.
+
+| Recording | Original median ms | Current median ms | Buffered median ms | Original → current p95 ms | Original → current peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Off | 19.162 | 10.144 | 9.604 | 22.827 → 10.625 | 13.16 → 12.03 |
+| Delta | 51.233 | 21.210 | 18.674 | 62.833 → 23.798 | 28.62 → 17.42 |
+| Full | 51.606 | 22.120 | 19.858 | 61.347 → 25.718 | 27.70 → 17.78 |
+
+[Raw timings, memory and allocation samples](../footprint-rust-parity/j-results.json) compare `d08ce8d` and `2e65dc7` in the same session on an Apple M5 Pro running macOS 26.7.3. Both used release builds with Rust 1.100.1, four workers and stripping disabled. Each row pools 33 measured batches per variant across three fresh processes. Each process discarded one warm-up. The last two columns use the existing API. RSS is the median of three process peaks. Timing includes JSON processing and excludes storage I/O and the final replay check. Earlier I04 timings came from a separate session.
+
+The 64 MiB pixel control changed little at the median. Delta took 0.918 ms before and 0.905 ms after, with a 2,987-byte record. Tail timings varied. Full recording's p95 went from 1.004 to 1.187 ms over 63 samples per build. A separate follow-up with 20 alternating pairs of processes (420 samples per build) reversed the p95 difference, from 2.094 to 1.911 ms. The pixel test showed no consistent change in tail latency. The cross-platform jobs check behavior only.
+
+### Allocation and compatibility checks
+
+- The [allocation probe](examples/checkpoint_allocations.rs) counted 1,080,891 allocations before and 243,333 after for the entire delta batch. Cumulative bytes allocated fell from 165,837,714 to 39,381,259. Checking the first checkpoint on its own took 67,795 allocations before and 13 after. These are medians of three untimed runs. The separate verification is excluded from the batch totals.
+- [Checkpoint verification](src/execution/checksum.rs) streams the large run trees in the original JSON key order. The fast path keeps some small metadata conversions. Apps enabling `serde_json/preserve_order` retain the original map traversal and can allocate more. All 15 local library, checkpoint and item tests passed under that feature.
+- Cloned checkpoints share immutable frames. Resuming with another live copy can still require a private copy. [Regression tests](tests/checkpoints.rs) cover buffer reuse, invalid bytes, changed public fields, wrong charts and revisions. The checkpoint and Foottrace formats are unchanged.
+- The [exchange test](../footprint-rust-parity/checkpoint-exchange.mjs) alternated the old and new release binaries after each answer. All four combinations of starting binary and encoding kept the 997 finished items, scored each input once, produced 1,000 ordered results and replayed in Foottrace.
+
+To repeat the local checks, use separate build directories for the two revisions. Copy the current allocation probe into the original examples directory for its measurement. Set `OLD_ITEM_RECOVERY` to the path of the original `item_recovery` executable. Use the [pinned comparison dependencies](#running-locally) for the exchange.
+
+```sh
+CARGO_PROFILE_RELEASE_STRIP=none cargo build --release --locked --example item_bench --example item_recovery --example checkpoint_allocations
+target/release/examples/checkpoint_allocations
+for mode in off delta full; do
+  /usr/bin/time -l target/release/examples/item_bench recovery "$mode"
+  /usr/bin/time -l target/release/examples/item_bench pixels "$mode"
+done
+# Run the following only on the current revision.
+for mode in off delta full; do
+  /usr/bin/time -l target/release/examples/item_bench buffered "$mode"
+done
+node ../footprint-rust-parity/checkpoint-exchange.mjs "$OLD_ITEM_RECOVERY" target/release/examples/item_recovery
+```
 
 ## I01–I05 item recovery
 
@@ -35,6 +72,8 @@ An item factory is called again for the item being resumed. Keep it deterministi
 The [36 separate JavaScript controls](../footprint-rust-parity/item-controls.mjs) cover failure precedence, a blocked sibling, and pauses before or after the split. They also check nested mounts, ordering, replay and closed logs. They do not count an interrupted item as a successful JS resume. The [H04 comparison](scripts/compatibility.mjs) checks that known limitation directly.
 
 ## I04 local measurements
+
+These are the original measurements at `0601662`. See [J checkpoint performance](#j-checkpoint-performance) for the direct before and after comparison.
 
 On this Apple M5 Pro running macOS 26.7.3, recording had little effect on the median time to process 64 MiB of borrowed input. The chart stored 256 numbers in a 2,987-byte record. In the 1,000-item recovery run, recording increased the median from about 39 ms to 108 ms. Both recorded modes saved around 620 KB of checkpoint data at the largest pause. This workload mostly sets new values, so delta and full are similar.
 
@@ -92,7 +131,7 @@ The [native regressions](tests/compatibility.rs) exercise the public Rust API. T
 
 | Evidence | Observed result |
 | --- | --- |
-| [Local gate](scripts/check.mjs) | Formatting and Clippy with warnings denied passed. **144 Rust checks each in debug and release**, including documentation and compile-fail examples. Zero ignored tests. 13 JS runner checks passed with zero skips. |
+| [Local gate](scripts/check.mjs) | Formatting and Clippy with warnings denied passed. **149 Rust checks each in debug and release**, including documentation and compile-fail examples. Zero ignored tests. 13 JS runner checks passed with zero skips. |
 | [B05](scripts/b05/check.mjs) | FootPrintJS 15.4.0 paired with native Rust for full and delta recording with fail-fast and best effort. All four combinations passed. Foottrace verified closure, counts and replay. |
 | [Pin](scripts/reference.mjs) | 15 JS entry points and 206 value exports by entry point, plus option defaults, type declaration digests and fixture inputs. Zod declarations are checked statically. |
 | [Common records](scripts/verify.mjs) | Rust 9/9 through the verifier and Foottrace replay. The earlier Swift 9/9 result at `292bb35` used the old pin. This matrix covers Rust. |
@@ -101,7 +140,7 @@ The [native regressions](tests/compatibility.rs) exercise the public Rust API. T
 | [Capture profiles](scripts/profiles.mjs) | 72 combinations of full, summary or disabled read and write observation, two commit encodings, two attribution settings and two nested-path settings. The driver compares the recorded subset, prefix states and readback. |
 | [Boundaries](scripts/boundaries.mjs) and [storage](tests/storage.rs) | JS and Rust entries read in both directions. Nested and repeated placements, pause legs, sink errors, incomplete records, modified writes and early joins are covered. Four JS helper limitations remain explicitly unavailable. |
 | [Generated cases](scripts/generated.mjs) | Seeds 1–256 passed. Three malformed charts rejected. Twelve approvals, twelve masked failures and twelve nested forks with a join passed. All twelve terminal-fork variants now agree with JS-04 and preserve child state. |
-| [Stress](scripts/stress.mjs) | 20 consecutive rounds across items, compatibility, fail-fast, recovery, edges, observability and storage. A hang or failure stops the run. All 100 additional local rounds of the nine item tests passed on Rust 1.100.1. |
+| [Stress](scripts/stress.mjs) | 20 consecutive rounds across checkpoints, items, compatibility, fail-fast, recovery, edges, observability and storage. A hang or failure stops the run. All 100 additional local rounds across these eight suites passed on Rust 1.100.1. |
 | [Independent JS probe](../footprint-rust-parity/reproduce.mjs) | Exit 1 on 15.3.0 for JS-01 and JS-03. Exit 0 on 15.4.0. All six JS-02 modes passed on both. JS-04 is the documented branch-table behavior in [PR 322](https://github.com/footprintjs/footPrint/pull/322). |
 
 Counts overlap. The test gate checks the named supported cases and expected differences. A green run cannot establish full equivalence. The [task ledger](../footprint-rust-parity/coverage.md) lists 19 verified tasks and 44 native implementations or host decisions. The standalone JS defect probes are local checks.

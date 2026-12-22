@@ -26,7 +26,7 @@ for (const extra of [[], ['--release']]) {
   assert.ok(counts.length);
   assert.ok(counts.every(([, , ...rest]) => rest.every((x) => Number(x) === 0)));
   const total = counts.reduce((n, m) => n + Number(m[1]), 0);
-  assert.ok(total >= 156, 'Rust test inventory shrank');
+  assert.ok(total >= 157, 'Rust test inventory shrank');
   console.log('PASS', total, 'Rust checks', extra.length ? 'release' : 'debug');
 }
 const large = JSON.parse(run('cargo', [

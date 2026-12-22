@@ -261,3 +261,54 @@ fn stopped_items_keep_children_finished_before_a_pause_or_failure() {
         }
     }
 }
+
+#[test]
+fn nested_batch_bookkeeping_keeps_the_outer_items_state() -> Result<()> {
+    for recording in [true, false] {
+        for policy in [FailurePolicy::FailFast, FailurePolicy::BestEffort] {
+            let flow = Flow::new()
+                .stage("load", |s| s.set("xs", json!([7, 8])))
+                .parallel_for_each(
+                    "rows",
+                    "xs",
+                    "out",
+                    2,
+                    FailurePolicy::FailFast,
+                    move |_, i| {
+                        if i == 1 {
+                            return Ok(Flow::new().stage("fail", |_| Err(Error("stop".into()))));
+                        }
+                        Ok(Flow::new()
+                            .stage("mark", |s| {
+                                s.set("marker", "retained")?;
+                                s.set("cells", json!([10, 20]))
+                            })
+                            .parallel_for_each("inner", "cells", "results", 2, policy, |_, j| {
+                                Ok(Flow::new().stage("work", move |s| {
+                                    if j == 1 {
+                                        s.interrupt("ask")?;
+                                    }
+                                    s.set("value", j + 1)
+                                }))
+                            }))
+                    },
+                );
+            let mut e = flow.executor(Options {
+                recording,
+                max_concurrency: 1,
+                ..Options::default()
+            });
+            assert_eq!(e.run().unwrap_err().0, "stop");
+            let first = &e.snapshot().unwrap().children["rows~0"];
+            assert_eq!(first.children["inner~0"].state["value"], 1);
+            assert_eq!(
+                json!(first.state),
+                json!({"marker":"retained","cells":[10,20],"item":7,"index":0})
+            );
+            if recording {
+                assert_eq!(first.state, first.record.replay()?);
+            }
+        }
+    }
+    Ok(())
+}

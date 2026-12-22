@@ -652,7 +652,11 @@ impl Run {
                 let mut progress = slot.lock().unwrap();
                 progress.pending = None;
                 if let Some(item) = &mut progress.item {
-                    item.state.clone_from(&self.state);
+                    // Empty commits and phase markers carry no state changes.
+                    // A nested batch emits them from a temporary, empty run.
+                    if !bundle.trace.is_empty() {
+                        item.state.clone_from(&self.state);
+                    }
                     item.record.commit_log.push(bundle.clone());
                 }
             }

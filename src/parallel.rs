@@ -299,6 +299,16 @@ impl Run {
         Ok(())
     }
 
+    fn item_markers(&mut self, ctx: &crate::Context) -> Result<()> {
+        // This temporary run owns only the parent log markers. With recording
+        // off, an empty commit would replace the outer item's working state.
+        if !ctx.options.recording {
+            return ctx.check();
+        }
+        self.invoke(ctx, |_| Ok(()))?;
+        self.phase(ctx, Phase::Repeat)
+    }
+
     pub(crate) fn fanout(
         &mut self,
         m: &mut Machine,
@@ -353,8 +363,7 @@ impl Run {
                 drop(saved);
                 child.placement = Some(ctx.id.clone());
                 self.keep_child(&name, child);
-                self.invoke(&ctx, |_| Ok(()))?;
-                self.phase(&ctx, Phase::Repeat)?;
+                self.item_markers(&ctx)?;
             }
             return Err(error.clone());
         }
@@ -394,8 +403,7 @@ impl Run {
             if ctx.options.capture.handoffs && !ctx.options.observers.is_empty() {
                 ctx.emit(crate::EventKind::Handoff,json!({"direction":"out","child":ctx.id,"index":i,"keys":child.state.keys().collect::<Vec<_>>()}))
             }
-            self.invoke(&ctx, |_| Ok(()))?;
-            self.phase(&ctx, Phase::Repeat)?;
+            self.item_markers(&ctx)?;
             child.placement = Some(ctx.id.clone());
             self.keep_child(&name, child);
         }

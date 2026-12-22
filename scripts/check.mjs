@@ -39,7 +39,8 @@ const upstream = run(process.execPath, ['--test', '--test-reporter=tap', '*.test
 assert.match(upstream, /# pass 13\b/);
 assert.match(upstream, /# skipped 0\b/);
 for (const [name, pattern] of [
-  ['b05/check', /PASS B05 FootPrintJS 15\.4\.0/],
+  ['b05/check', /PASS B05 FootPrintJS 15\.4\.1/],
+  ['terminal-resume', /PASS JS-06 8 terminal resumes/],
   ['verify', /9\/9 Rust/],
   ['parity', /23\/23 live/],
   ['scenarios', /11 scenarios, 1 documented/],

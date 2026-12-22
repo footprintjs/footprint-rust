@@ -26,6 +26,7 @@ pub use contract::{Contract, validate_schema};
 mod effects;
 mod execution;
 mod flow;
+mod records;
 pub use effects::{Effect, MAX_IDEMPOTENCY_KEY_LENGTH, valid_key as valid_idempotency_key};
 mod tasks;
 pub use tasks::RunTask;
@@ -101,6 +102,7 @@ pub struct Record {
 #[serde(rename_all = "camelCase")]
 pub struct Bundle {
     pub runtime_stage_id: String,
+    #[serde(deserialize_with = "records::read_trace")]
     pub trace: Vec<Write>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub overwrite: State,

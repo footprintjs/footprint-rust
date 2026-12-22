@@ -26,9 +26,15 @@ for (const extra of [[], ['--release']]) {
   assert.ok(counts.length);
   assert.ok(counts.every(([, , ...rest]) => rest.every((x) => Number(x) === 0)));
   const total = counts.reduce((n, m) => n + Number(m[1]), 0);
-  assert.ok(total >= 149, 'Rust test inventory shrank');
+  assert.ok(total >= 155, 'Rust test inventory shrank');
   console.log('PASS', total, 'Rust checks', extra.length ? 'release' : 'debug');
 }
+const large = JSON.parse(run('cargo', [
+  'run', '--locked', '--offline', '--release', '--example', 'scale', '--', '10000', '100', 'delta',
+]));
+assert.deepEqual([large.size, large.questions, large.mode], [10000, 100, 'delta']);
+assert.ok(large.total_bytes > large.largest_bytes && large.largest_bytes > 0);
+console.log('PASS K04 10000 ordered results, 100 saved resumes and parent replay');
 const upstream = run(process.execPath, ['--test', '--test-reporter=tap', '*.test.mjs'], runner);
 assert.match(upstream, /# pass 13\b/);
 assert.match(upstream, /# skipped 0\b/);

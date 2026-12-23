@@ -2,21 +2,27 @@
 
 [Crate guide](README.md) · [63-task evidence](../footprint-rust-parity/coverage.md) · [FootPrintJS findings](../footprint-rust-parity/footprintjs-findings.md) · [Fail-fast behavior](FORK-STOP.md)
 
-**Tested versions.** Rust `9c7f7ac` (crate 0.2.0, unpublished), shared cases `16f118e`, FootPrintJS 16.0.0, Foottrace 4.3.1 and Node 24.21.0. The runtime uses Serde and serde_json. The allocation probe uses a development dependency. Node runs the optional reference comparisons.
+**Tested versions.** Rust `f34958d` (crate 0.2.0, unpublished), shared cases `16f118e`, FootPrintJS 16.0.0, Foottrace 4.3.1 and Node 24.21.0. The runtime uses Serde and serde_json. The allocation probe uses a development dependency. Node runs the optional reference comparisons.
 
 ## G05 native matrix
 
-**All six native jobs passed.** The [private G05 run](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51358792491) used [snapshot fb2e739](https://github.com/footprintjs/footprint-rs-g05/commit/fb2e7393f93cd473486e978cef9fa511cba12656). The [saved results](../footprint-rust-parity/m16/public/platforms.json) include source revisions, host checks, compiler versions, test counts and artifact IDs. See the earlier [internal builder run](../footprint-rust-parity/m16/platforms.json) and [L04 run](../footprint-rust-parity/g05-results.json).
+All six [private G05 jobs](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51378468585) passed on the [source snapshot](https://github.com/footprintjs/footprint-rs-g05/commit/ca682ef5018c60db067e489f9ac2b48a1a9f664f). The snapshot matched all 123 expected paths, file modes and Git blob IDs. Each host passed 189 Rust checks in debug and 189 in release, 20 stress rounds including Phase N, nine shared replays, 23 comparisons, 256 generated cases and 24 FootPrintJS 16 controls. Both record sizes were identical across the six jobs. [Saved jobs](../footprint-rust-parity/n/platforms.json) · [Earlier Phase M run](../footprint-rust-parity/m16/public/platforms.json)
 
 | Runner | Native Rust host | Rust 1.88.0 | Rust 1.100.1 |
 | --- | --- | --- | --- |
-| Ubuntu 24.04 | `x86_64-unknown-linux-gnu` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51358792491/job/158673275666) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51358792491/job/158673274654) |
-| Windows Server 2025 | `x86_64-pc-windows-msvc` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51358792491/job/158673275256) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51358792491/job/158673275476) |
-| macOS 15 | `aarch64-apple-darwin` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51358792491/job/158673275369) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51358792491/job/158673275336) |
+| Ubuntu 24.04 | `x86_64-unknown-linux-gnu` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51378468585/job/158741658713) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51378468585/job/158741658515) |
+| Windows Server 2025 | `x86_64-pc-windows-msvc` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51378468585/job/158741658738) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51378468585/job/158741658783) |
+| macOS 15 | `aarch64-apple-darwin` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51378468585/job/158741658503) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51378468585/job/158741657961) |
 
 Rust 1.100.1 also passed on a local Apple Silicon Mac running macOS 26.7.3. The [earlier negative controls](../footprint-rust-parity/g05-0fb8ced.json) rejected a deliberately incorrect host and compiler version. Rust 1.88 is the declared minimum. The matrix tests two exact releases. Other targets and intermediate releases remain unverified.
 
 The [workflow](scripts/g05.yml) runs in a dedicated private repository on pushes to its main branch or manual dispatch. It checks a source-only snapshot, with no automatic sync from the development repositories. Its jobs install the locked dependencies, verify the native host and toolchain, then run the checks below with 256 generated cases and 20 stress rounds. Logs, the result summary and any reduced failing cases are retained as job artifacts for 14 days.
+
+## Phase N · Typed batches
+
+[Measurements and decisions](../footprint-rust-parity/n/README.md) · [Application checks](tests/phase_n.rs) · [Image example](examples/tile_records.rs)
+
+Typed batches give each worker an exclusive slot for its output. The 1,024-item test without recording allocated 18,264 bytes versus 185,176 previously. The local timing ranges were too wide to support a speed claim. The separate worker reuse experiment missed the adoption threshold. The record and recovery examples use the existing public interface. The proposed convenience methods await approval.
 
 ## Phase M · FootPrintJS 16
 
@@ -203,7 +209,7 @@ The [native regressions](tests/compatibility.rs) exercise the public Rust API. T
 
 | Evidence | Observed result |
 | --- | --- |
-| [Local gate](scripts/check.mjs) | Formatting and Clippy with warnings denied passed. **184 Rust checks each in debug and release**, including documentation and compile-fail examples. Zero ignored tests. 13 JS runner checks passed with zero skips. |
+| [Local gate](scripts/check.mjs) | Formatting and Clippy with warnings denied passed. **189 Rust checks each in debug and release**, including documentation and compile-fail examples. Zero ignored tests. 13 JS runner checks passed with zero skips. |
 | [Phase M](scripts/v16.mjs) | 15 application tests and 24 JS controls including the new loop, recovery and mapper behavior. |
 | [B05](scripts/b05/check.mjs) | FootPrintJS 16.0.0 paired with native Rust for full and delta recording with fail-fast and best effort. All four combinations passed. Foottrace verified closure, counts and replay. |
 | [Pin](scripts/reference.mjs) | 15 JS entry points and 206 value exports by entry point, plus option defaults, type declaration digests and fixture inputs. Zod declarations are checked statically. |

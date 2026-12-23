@@ -1,5 +1,7 @@
 mod checksum;
+mod placements;
 use crate::{Context, Error, Flow, Journal, Options, Result, Run, Scope, State, check_name};
+use placements::{Placements, placements};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -11,7 +13,7 @@ use std::{
     thread,
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub(crate) struct Frame {
     pub pc: usize,
     pub run: Run,
@@ -22,28 +24,9 @@ pub(crate) struct Frame {
     pub branch_results: Option<State>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub items: Option<Box<crate::parallel::ItemBatch>>,
-    pub placements: BTreeMap<String, String>,
+    pub(crate) placements: Placements,
 }
 
-// Run::placement belongs to the private checkpoint, outside portable JSON.
-// Completed items may themselves own nested or repeated child runs. Preserve
-// those addresses, including when another item is the one waiting.
-fn placements(run: &Run) -> BTreeMap<String, String> {
-    fn visit(run: &Run, prefix: &str, out: &mut BTreeMap<String, String>) {
-        for (key, child) in &run.children {
-            let path = format!("{prefix}{key}");
-            if !child.children.is_empty() {
-                visit(child, &format!("{path}\u{1f}"), out);
-            }
-            if let Some(id) = &child.placement {
-                out.insert(path, id.clone());
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    visit(run, "", &mut out);
-    out
-}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BranchWait {
     pub name: String,

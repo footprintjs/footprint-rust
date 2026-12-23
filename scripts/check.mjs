@@ -26,9 +26,12 @@ for (const extra of [[], ['--release']]) {
   assert.ok(counts.length);
   assert.ok(counts.every(([, , ...rest]) => rest.every((x) => Number(x) === 0)));
   const total = counts.reduce((n, m) => n + Number(m[1]), 0);
-  assert.ok(total >= 158, 'Rust test inventory shrank');
+  assert.ok(total >= 160, 'Rust test inventory shrank');
+  assert.match(result, /another_answer_does_not_allocate_an_index_entry_per_finished_sibling \.\.\. ok/);
+  assert.match(result, /completed_siblings_accept_reordered_paths_and_keep_exact_saved_bytes \.\.\. ok/);
   console.log('PASS', total, 'Rust checks', extra.length ? 'release' : 'debug');
 }
+console.log('PASS L03 retained children allocation check');
 const large = JSON.parse(run('cargo', [
   'run', '--locked', '--offline', '--release', '--example', 'scale', '--', '10000', '100', 'delta',
 ]));

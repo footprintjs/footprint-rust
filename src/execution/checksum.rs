@@ -7,7 +7,7 @@ use crate::{
     Bundle, Error, Record, Run, Write,
     parallel::{ItemBatch, ItemWait},
 };
-use serde::{Serialize, Serializer, ser::SerializeMap};
+use serde::Serialize;
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
@@ -39,7 +39,7 @@ static SORTED: LazyLock<bool> = LazyLock::new(|| {
 pub(super) fn checksum(cp: &Checkpoint) -> crate::Result<u64> {
     let mut sink = Checksum(0xcbf29ce484222325);
     if *SORTED {
-        serde_json::to_writer(&mut sink, &Ordered(cp))
+        Ordered(cp).emit(&mut sink)
     } else {
         let mut value = serde_json::to_value(cp).map_err(|e| Error(e.to_string()))?;
         value["integrity"] = serde_json::json!(0);
@@ -53,12 +53,61 @@ pub(super) fn checksum(cp: &Checkpoint) -> crate::Result<u64> {
 // Retain Value ordering for the small amount of stage and mount metadata.
 struct Ordered<'a, T>(&'a T);
 
-fn metadata<T: Serialize, E: serde::ser::Error>(v: &T) -> Result<serde_json::Value, E> {
-    serde_json::to_value(v).map_err(E::custom)
+fn metadata<T: Serialize>(v: &T) -> serde_json::Result<serde_json::Value> {
+    serde_json::to_value(v)
 }
 
-impl Serialize for Ordered<'_, Checkpoint> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+// Only literal field identifiers use the pre-encoded punctuation. All user
+// strings, including dynamic map keys, still go through serde_json escaping.
+macro_rules! key {
+    ($name:ident) => {
+        concat!(",\"", stringify!($name), "\":").as_bytes()
+    };
+}
+
+fn raw(out: &mut impl io::Write, bytes: &[u8]) -> serde_json::Result<()> {
+    out.write_all(bytes).map_err(serde::ser::Error::custom)
+}
+
+trait Canonical {
+    fn emit(&self, out: &mut impl io::Write) -> serde_json::Result<()>;
+}
+
+struct Object<'a, W> {
+    out: &'a mut W,
+    empty: bool,
+}
+
+impl<'a, W: io::Write> Object<'a, W> {
+    fn new(out: &'a mut W) -> serde_json::Result<Self> {
+        raw(out, b"{")?;
+        Ok(Self { out, empty: true })
+    }
+    fn key(&mut self, key: &'static [u8]) -> serde_json::Result<()> {
+        raw(
+            self.out,
+            if std::mem::take(&mut self.empty) {
+                &key[1..]
+            } else {
+                key
+            },
+        )
+    }
+    fn field<T: Serialize>(&mut self, key: &'static [u8], value: &T) -> serde_json::Result<()> {
+        self.key(key)?;
+        serde_json::to_writer(&mut self.out, value)
+    }
+    fn nested(&mut self, key: &'static [u8], value: &impl Canonical) -> serde_json::Result<()> {
+        self.key(key)?;
+        value.emit(self.out)
+    }
+    fn end(self) -> serde_json::Result<()> {
+        raw(self.out, b"}")
+    }
+}
+
+impl Canonical for Ordered<'_, Checkpoint> {
+    fn emit(&self, out: &mut impl io::Write) -> serde_json::Result<()> {
         let Checkpoint {
             answers,
             chart,
@@ -75,56 +124,56 @@ impl Serialize for Ordered<'_, Checkpoint> {
             version,
             visit_counts,
         } = self.0;
-        let mut m = s.serialize_map(None)?;
-        m.serialize_entry("answers", &metadata::<_, S::Error>(answers)?)?;
-        m.serialize_entry("chart", chart)?;
-        m.serialize_entry("executionCount", execution_count)?;
-        m.serialize_entry("frames", &Ordered(frames.as_ref()))?;
-        m.serialize_entry("integrity", &0)?;
-        m.serialize_entry("marks", marks)?;
-        m.serialize_entry("nonce", nonce)?;
-        m.serialize_entry("operations", operations)?;
-        m.serialize_entry("pauseData", pause_data)?;
-        m.serialize_entry("pausedStageId", paused_stage_id)?;
-        m.serialize_entry("revision", revision)?;
-        m.serialize_entry("settings", settings)?;
-        m.serialize_entry("version", version)?;
-        m.serialize_entry("visitCounts", visit_counts)?;
+        let mut m = Object::new(out)?;
+        m.field(key!(answers), &metadata(answers)?)?;
+        m.field(key!(chart), chart)?;
+        m.field(key!(executionCount), execution_count)?;
+        m.nested(key!(frames), &Ordered(frames.as_ref()))?;
+        m.field(key!(integrity), &0)?;
+        m.field(key!(marks), marks)?;
+        m.field(key!(nonce), nonce)?;
+        m.field(key!(operations), operations)?;
+        m.field(key!(pauseData), pause_data)?;
+        m.field(key!(pausedStageId), paused_stage_id)?;
+        m.field(key!(revision), revision)?;
+        m.field(key!(settings), settings)?;
+        m.field(key!(version), version)?;
+        m.field(key!(visitCounts), visit_counts)?;
         m.end()
     }
 }
 
-impl Serialize for Ordered<'_, Frame> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+impl Canonical for Ordered<'_, Frame> {
+    fn emit(&self, out: &mut impl io::Write) -> serde_json::Result<()> {
         let Frame {
             address,
             branch_results,
             items,
             pc,
             placement,
-            placements,
+            placements: _,
             run,
             waits,
         } = self.0;
-        let mut m = s.serialize_map(None)?;
-        m.serialize_entry("address", address)?;
+        let mut m = Object::new(out)?;
+        m.field(key!(address), address)?;
         if let Some(branches) = branch_results {
-            m.serialize_entry("branch_results", branches)?;
+            m.field(key!(branch_results), branches)?;
         }
         if let Some(batch) = items {
-            m.serialize_entry("items", &Ordered(batch.as_ref()))?;
+            m.nested(key!(items), &Ordered(batch.as_ref()))?;
         }
-        m.serialize_entry("pc", pc)?;
-        m.serialize_entry("placement", &metadata::<_, S::Error>(placement)?)?;
-        m.serialize_entry("placements", placements)?;
-        m.serialize_entry("run", &Ordered(run))?;
-        m.serialize_entry("waits", &metadata::<_, S::Error>(waits)?)?;
+        m.field(key!(pc), pc)?;
+        m.field(key!(placement), &metadata(placement)?)?;
+        m.field(key!(placements), &super::placements::Paths(self.0))?;
+        m.nested(key!(run), &Ordered(run))?;
+        m.field(key!(waits), &metadata(waits)?)?;
         m.end()
     }
 }
 
-impl Serialize for Ordered<'_, ItemBatch> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+impl Canonical for Ordered<'_, ItemBatch> {
+    fn emit(&self, out: &mut impl io::Write) -> serde_json::Result<()> {
         let ItemBatch {
             began_at,
             failed,
@@ -139,19 +188,20 @@ impl Serialize for Ordered<'_, ItemBatch> {
             .iter()
             .map(|(i, w)| (i.to_string(), Ordered(w)))
             .collect();
-        let mut m = s.serialize_map(None)?;
-        m.serialize_entry("began_at", began_at)?;
-        m.serialize_entry("failed", failed)?;
-        m.serialize_entry("len", len)?;
-        m.serialize_entry("policy", policy)?;
-        m.serialize_entry("reads", reads)?;
-        m.serialize_entry("waiting", &queue)?;
+        let mut m = Object::new(out)?;
+        m.field(key!(began_at), began_at)?;
+        m.field(key!(failed), failed)?;
+        m.field(key!(len), len)?;
+        m.field(key!(policy), policy)?;
+        m.field(key!(reads), reads)?;
+        m.key(key!(waiting))?;
+        object(m.out, queue.into_iter())?;
         m.end()
     }
 }
 
-impl Serialize for Ordered<'_, ItemWait> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+impl Canonical for Ordered<'_, ItemWait> {
+    fn emit(&self, out: &mut impl io::Write) -> serde_json::Result<()> {
         let ItemWait {
             address,
             answers,
@@ -161,49 +211,49 @@ impl Serialize for Ordered<'_, ItemWait> {
             stage,
             visits,
         } = self.0;
-        let mut m = s.serialize_map(None)?;
-        m.serialize_entry("address", address)?;
-        m.serialize_entry("answers", &metadata::<_, S::Error>(answers)?)?;
-        m.serialize_entry("frames", &Ordered(frames))?;
-        m.serialize_entry("question", question)?;
-        m.serialize_entry("shape", shape)?;
-        m.serialize_entry("stage", stage)?;
-        m.serialize_entry("visits", visits)?;
+        let mut m = Object::new(out)?;
+        m.field(key!(address), address)?;
+        m.field(key!(answers), &metadata(answers)?)?;
+        m.nested(key!(frames), &Ordered(frames))?;
+        m.field(key!(question), question)?;
+        m.field(key!(shape), shape)?;
+        m.field(key!(stage), stage)?;
+        m.field(key!(visits), visits)?;
         m.end()
     }
 }
 
-impl Serialize for Ordered<'_, Run> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+impl Canonical for Ordered<'_, Run> {
+    fn emit(&self, out: &mut impl io::Write) -> serde_json::Result<()> {
         let Run {
             children,
             record,
             state,
             placement: _,
         } = self.0;
-        let mut m = s.serialize_map(None)?;
-        m.serialize_entry("children", &Ordered(children))?;
-        m.serialize_entry("record", &Ordered(record))?;
-        m.serialize_entry("state", state)?;
+        let mut m = Object::new(out)?;
+        m.nested(key!(children), &Ordered(children))?;
+        m.nested(key!(record), &Ordered(record))?;
+        m.field(key!(state), state)?;
         m.end()
     }
 }
 
-impl Serialize for Ordered<'_, Record> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+impl Canonical for Ordered<'_, Record> {
+    fn emit(&self, out: &mut impl io::Write) -> serde_json::Result<()> {
         let Record {
             commit_log,
             initial_state,
         } = self.0;
-        let mut m = s.serialize_map(None)?;
-        m.serialize_entry("commitLog", &Ordered(commit_log))?;
-        m.serialize_entry("initialState", initial_state)?;
+        let mut m = Object::new(out)?;
+        m.nested(key!(commitLog), &Ordered(commit_log))?;
+        m.field(key!(initialState), initial_state)?;
         m.end()
     }
 }
 
-impl Serialize for Ordered<'_, Bundle> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+impl Canonical for Ordered<'_, Bundle> {
+    fn emit(&self, out: &mut impl io::Write) -> serde_json::Result<()> {
         let Bundle {
             began_at,
             outside_inputs,
@@ -216,39 +266,39 @@ impl Serialize for Ordered<'_, Bundle> {
             untracked_sources,
             updates,
         } = self.0;
-        let mut m = s.serialize_map(None)?;
+        let mut m = Object::new(out)?;
         if let Some(n) = began_at {
-            m.serialize_entry("beganAt", n)?;
+            m.field(key!(beganAt), n)?;
         }
         if let Some(v) = outside_inputs {
-            m.serialize_entry("outsideInputs", v)?;
+            m.field(key!(outsideInputs), v)?;
         }
         if !overwrite.is_empty() {
-            m.serialize_entry("overwrite", overwrite)?;
+            m.field(key!(overwrite), overwrite)?;
         }
         if let Some(p) = phase {
-            m.serialize_entry("phase", p)?;
+            m.field(key!(phase), p)?;
         }
         if !redacted_paths.is_empty() {
-            m.serialize_entry("redactedPaths", redacted_paths)?;
+            m.field(key!(redactedPaths), redacted_paths)?;
         }
-        m.serialize_entry("runtimeStageId", runtime_stage_id)?;
+        m.field(key!(runtimeStageId), runtime_stage_id)?;
         if !tags.is_empty() {
-            m.serialize_entry("tags", tags)?;
+            m.field(key!(tags), tags)?;
         }
-        m.serialize_entry("trace", &Ordered(trace))?;
+        m.nested(key!(trace), &Ordered(trace))?;
         if !untracked_sources.is_empty() {
-            m.serialize_entry("untrackedSources", untracked_sources)?;
+            m.field(key!(untrackedSources), untracked_sources)?;
         }
         if !updates.is_empty() {
-            m.serialize_entry("updates", updates)?;
+            m.field(key!(updates), updates)?;
         }
         m.end()
     }
 }
 
-impl Serialize for Ordered<'_, Write> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+impl Canonical for Ordered<'_, Write> {
+    fn emit(&self, out: &mut impl io::Write) -> serde_json::Result<()> {
         let Write {
             derivation,
             path,
@@ -257,40 +307,70 @@ impl Serialize for Ordered<'_, Write> {
             provenance,
             verb,
         } = self.0;
-        let mut m = s.serialize_map(None)?;
+        let mut m = Object::new(out)?;
         if let Some(v) = derivation {
-            m.serialize_entry("derivation", v)?;
+            m.field(key!(derivation), v)?;
         }
-        m.serialize_entry("path", path)?;
+        m.field(key!(path), path)?;
         if !read_attempts.is_empty() {
-            m.serialize_entry("readAttempts", read_attempts)?;
+            m.field(key!(readAttempts), read_attempts)?;
         }
         if *provenance {
-            m.serialize_entry("readKeys", read_keys)?;
+            m.field(key!(readKeys), read_keys)?;
         }
-        m.serialize_entry("verb", verb)?;
+        m.field(key!(verb), verb)?;
         m.end()
     }
 }
 
-impl Serialize for Ordered<'_, BTreeMap<String, Run>> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_map(self.0.iter().map(|(k, r)| (k, Ordered(r))))
+// Dynamic keys (branch IDs and item numbers) must be escaped by serde_json.
+fn object(
+    out: &mut impl io::Write,
+    entries: impl Iterator<Item = (impl AsRef<str>, impl Canonical)>,
+) -> serde_json::Result<()> {
+    raw(out, b"{")?;
+    for (i, (key, value)) in entries.enumerate() {
+        if i > 0 {
+            raw(out, b",")?;
+        }
+        serde_json::to_writer(&mut *out, key.as_ref())?;
+        raw(out, b":")?;
+        value.emit(out)?;
+    }
+    raw(out, b"}")
+}
+
+impl Canonical for Ordered<'_, BTreeMap<String, Run>> {
+    fn emit(&self, out: &mut impl io::Write) -> serde_json::Result<()> {
+        object(out, self.0.iter().map(|(k, v)| (k, Ordered(v))))
     }
 }
 
-impl Serialize for Ordered<'_, VecDeque<Frame>> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_seq(self.0.iter().map(Ordered))
+fn array(
+    out: &mut impl io::Write,
+    elements: impl Iterator<Item = impl Canonical>,
+) -> serde_json::Result<()> {
+    raw(out, b"[")?;
+    for (n, x) in elements.enumerate() {
+        if n > 0 {
+            raw(out, b",")?;
+        }
+        x.emit(out)?;
+    }
+    raw(out, b"]")
+}
+impl Canonical for Ordered<'_, VecDeque<Frame>> {
+    fn emit(&self, out: &mut impl io::Write) -> serde_json::Result<()> {
+        array(out, self.0.iter().map(Ordered))
     }
 }
 
-impl<'a, T> Serialize for Ordered<'a, Vec<T>>
+impl<'a, T> Canonical for Ordered<'a, Vec<T>>
 where
-    Ordered<'a, T>: Serialize,
+    Ordered<'a, T>: Canonical,
 {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_seq(self.0.iter().map(Ordered))
+    fn emit(&self, out: &mut impl io::Write) -> serde_json::Result<()> {
+        array(out, self.0.iter().map(Ordered))
     }
 }
 
@@ -313,7 +393,9 @@ mod tests {
         old["integrity"] = json!(0);
         let bytes = serde_json::to_vec(&old).unwrap();
         if *SORTED {
-            assert_eq!(serde_json::to_vec(&Ordered(cp)).unwrap(), bytes);
+            let mut canonical = vec![];
+            Ordered(cp).emit(&mut canonical).unwrap();
+            assert_eq!(canonical, bytes);
         }
         let expected = bytes.iter().fold(0xcbf29ce484222325u64, |x, &b| {
             (x ^ u64::from(b)).wrapping_mul(1099511628211)

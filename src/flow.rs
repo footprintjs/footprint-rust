@@ -733,13 +733,7 @@ impl Flow {
                 return Err(Error("invalid checkpoint position".into()));
             }
             *run = frame.run;
-            for (path, id) in frame.placements {
-                let child = path
-                    .split('\u{1f}')
-                    .try_fold(&mut *run, |r, k| r.children.get_mut(k))
-                    .ok_or_else(|| Error("missing saved child placement".into()))?;
-                child.placement = Some(id);
-            }
+            frame.placements.restore(run)?;
             waits = frame.waits;
             items = frame.items;
             m.branch_results = frame.branch_results;

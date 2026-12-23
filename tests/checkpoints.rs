@@ -96,3 +96,55 @@ fn altered_saved_or_public_fields_are_refused_before_resuming() -> Result<()> {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     Ok(())
 }
+
+#[test]
+fn completed_siblings_accept_reordered_paths_and_keep_exact_saved_bytes() -> Result<()> {
+    use footprint_rs::{Encoding, FailurePolicy};
+    for encoding in [Encoding::Full, Encoding::Delta] {
+        let opts = Options {
+            encoding,
+            max_concurrency: 1,
+            ..Options::default()
+        };
+        let flow = Flow::new()
+            .stage("load", |s| s.set("xs", json!(["β", "a\nb", "c\"d"])))
+            .parallel_for_each("each", "xs", "out", 3, FailurePolicy::FailFast, |_, i| {
+                Ok(Flow::new()
+                    .stage("edit", |s| {
+                        s.set("payload", json!({"é":[true,null,"\"\\\n"]}))
+                    })
+                    .pausable(
+                        "review",
+                        move |_| Ok((i == 2).then(|| json!(i))),
+                        |s, a| s.set("answer", a.clone()),
+                    ))
+            });
+        let cp = pause(flow.start(opts.clone())?);
+        let bytes = cp.save()?;
+        let body = std::str::from_utf8(&bytes).unwrap();
+        let index = &json!(cp)["frames"][0]["placements"];
+        let a = &index["each~0"];
+        let b = &index["each~1"];
+        assert!(a.is_string() && b.is_string());
+        let sorted = format!(r#""each~0":{a},"each~1":{b}"#);
+        assert_eq!(body.matches(&sorted).count(), 1);
+        for other in [
+            format!(r#""each~1":{b},"each~0":{a}"#),
+            format!(r#""each~0":"old","each~0":{a},"each~1":{b}"#),
+        ] {
+            let copy = Checkpoint::load(body.replace(&sorted, &other).as_bytes())?;
+            assert_eq!(copy.save()?, bytes);
+            let done = flow.resume(copy, json!("yes"), opts.clone())?.complete()?;
+            for name in ["each~0", "each~1"] {
+                let child = &done.children[name];
+                assert_eq!(child.placement.as_deref(), index[name].as_str());
+                assert_eq!(child.record.replay()?, child.state);
+            }
+            assert_eq!(done.state["out"][2]["answer"], "yes");
+        }
+        let corrupt = body.replace(&sorted, &format!(r#""each~0":{b},"each~1":{a}"#));
+        assert!(Checkpoint::load(corrupt.as_bytes()).is_err());
+        assert_eq!(cp.save()?, bytes);
+    }
+    Ok(())
+}

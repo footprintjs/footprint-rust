@@ -8,7 +8,7 @@ pub(super) struct Job {
     name: String,
     address: String,
     flow: Flow,
-    child: Run,
+    item: Value,
     context: Context,
     reserved: Option<usize>,
     saved: Option<Box<Resume>>,
@@ -52,26 +52,11 @@ impl Job {
         } else {
             m.next(prefix, &name)?
         };
-        let mut child = Run::default();
         let mut child_context = m.root.child(&ctx.id);
-        if saved.is_some() {
-            // Bind the original input without repeating a seed commit.
-            let input = State::from_iter([("item".into(), item), ("index".into(), json!(i))]);
-            child_context.bind(&flow, input)?;
-        } else {
-            let mut seed = Scope::new(&child.state, None, child_context.at(&ctx.id));
-            seed.set("item", item)?;
-            seed.set("index", i)?;
-            if ctx.options.capture.handoffs && !ctx.options.observers.is_empty() {
-                ctx.emit(
-                    crate::EventKind::Handoff,
-                    json!({"child":ctx.id,"index":i,"direction":"in","keys":["item","index"]}),
-                )
-            }
-            if let Some(bundle) = seed.finish().apply(&mut child.state) {
-                child.record.commit_log.push(bundle)
-            }
-            child_context.bind(&flow, child.state.clone())?;
+        // Validate before starting any worker. Seeding, handoffs and the
+        // child's time budget belong to execution, not time in the queue.
+        if let Some(schema) = &flow.schema {
+            crate::validate_schema(&schema.input, &json!({"item":item,"index":i}))?;
         }
         if batch.policy == FailurePolicy::FailFast {
             let slot = Slot::default();
@@ -95,7 +80,7 @@ impl Job {
             name,
             address: ctx.id,
             flow,
-            child,
+            item,
             context: child_context,
             reserved,
             saved,
@@ -121,7 +106,7 @@ impl Job {
             name,
             address,
             flow,
-            mut child,
+            item,
             context,
             reserved,
             saved,
@@ -137,10 +122,36 @@ impl Job {
         }
         worker.root.enter_branch(branch);
         let path = format!("{prefix}{name}/");
-        let prior = worker.frames.front().map_or(&child, |f| &f.run);
-        if let Some(log) = &worker.root.log
-            && let Err(e) = log.open(&prior.record.initial_state, Some(&name))
-        {
+        let mut child = Run::default();
+        let begin = (|| -> Result<()> {
+            worker.root.check()?;
+            let input = if worker.frames.is_empty() {
+                let mut ctx = worker.root.at(&address);
+                ctx.progress = None;
+                let mut seed = Scope::new(&child.state, None, ctx.clone());
+                seed.set("item", item)?;
+                seed.set("index", i)?;
+                if ctx.options.capture.handoffs && !ctx.options.observers.is_empty() {
+                    ctx.emit(
+                        crate::EventKind::Handoff,
+                        json!({"child":address,"index":i,"direction":"in","keys":["item","index"]}),
+                    );
+                }
+                if let Some(bundle) = seed.finish().apply(&mut child.state) {
+                    child.record.commit_log.push(bundle);
+                }
+                child.state.clone()
+            } else {
+                State::from_iter([("item".into(), item), ("index".into(), json!(i))])
+            };
+            worker.root.bind(&flow, input)?;
+            if let Some(log) = &worker.root.log {
+                let prior = worker.frames.front().map_or(&child, |f| &f.run);
+                log.open(&prior.record.initial_state, Some(&name))?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = begin {
             return (
                 ItemResult {
                     index: i,
@@ -154,6 +165,7 @@ impl Job {
                 Some(name),
             );
         }
+        let prior = worker.frames.front().map_or(&child, |f| &f.run);
         let result = (|| {
             for bundle in &prior.record.commit_log {
                 if worker.frames.is_empty() && !worker.root.options.observers.is_empty() {

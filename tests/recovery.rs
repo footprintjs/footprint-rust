@@ -374,7 +374,15 @@ fn failed_mapper_cannot_settle_or_release_successor() -> Result<()> {
         let mut e = f.executor(Options::default());
         assert!(e.run().is_err());
         let r = e.snapshot().unwrap();
-        assert_eq!(r.record.commit_log.len(), 1);
+        // v16 records the failure at the mount even when it writes nothing.
+        // An empty entry is not a settlement or a successful exit.
+        assert_eq!(r.record.commit_log.len(), 2);
+        let failed = &r.record.commit_log[1];
+        assert_eq!(failed.runtime_stage_id, "mount#1");
+        assert!(failed.trace.is_empty() && failed.phase.is_none());
+        assert_eq!(r.children.contains_key("mount"), !input);
+        assert_eq!(r.state["n"], 1);
+        assert_eq!(r.state, r.record.replay()?);
         assert!(!r.state.contains_key("partial"));
     }
     Ok(())

@@ -159,6 +159,7 @@ impl Run {
         let completed = dispatch(
             &m.root,
             policy,
+            None,
             jobs,
             move |(stage, key, ctx, slot), branch| {
                 let mut worker = ctx.clone();
@@ -214,7 +215,7 @@ impl Run {
             }
             if let Err(err) = result {
                 ctx.emit(crate::EventKind::BranchError, json!({"branch":name}));
-                if policy == FailurePolicy::FailFast {
+                if policy == FailurePolicy::FailFast || err.kind() == crate::FailureKind::Invalid {
                     first_failure.get_or_insert((ctx.id.clone(), err));
                 }
             }
@@ -316,6 +317,7 @@ impl Run {
         jobs: Vec<(usize, String, Flow, Value)>,
         batch: &mut ItemBatch,
         depth: usize,
+        workers: Option<usize>,
     ) -> Result<()> {
         let policy = batch.policy;
         for (_, _, flow, _) in &jobs {
@@ -331,7 +333,7 @@ impl Run {
             prepared.push(job);
         }
         let prefix = prefix.to_owned();
-        let completed = dispatch(&m.root, policy, prepared, move |job, branch| {
+        let completed = dispatch(&m.root, policy, workers, prepared, move |job, branch| {
             job.execute(&prefix, depth, branch)
         })?;
         if policy == FailurePolicy::FailFast
@@ -381,6 +383,10 @@ impl Run {
             m.root.check()?;
             let ctx = m.root.at(&address);
             match outcome {
+                Err(error) if error.kind() == crate::FailureKind::Invalid => {
+                    m.current = ctx.id.clone();
+                    return Err(error);
+                }
                 Err(_) => {
                     batch.failed.insert(i);
                     ctx.emit(crate::EventKind::BranchError, json!({"branch":name}));

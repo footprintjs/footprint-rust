@@ -11,6 +11,7 @@ pub struct Scope<'a> {
     pub(crate) ctx: Context,
     pub(crate) reads: Vec<String>,
     pub(crate) resolving: bool,
+    pub(crate) in_mapper: bool,
     pub(crate) decision: Option<Value>,
     sources: usize,
     pub(crate) answers: Option<Box<crate::questions::Answers>>,
@@ -28,6 +29,8 @@ pub(crate) struct Pending {
     pub bundle: Option<Bundle>,
     pub stop: bool,
     pub question: Option<Value>,
+    #[serde(skip)]
+    pub caught: Option<Box<(String, String)>>,
     #[serde(skip)]
     pub prior: Vec<crate::questions::Answered>,
     pub children: Vec<(String, crate::Run)>,
@@ -47,6 +50,7 @@ impl<'a> Scope<'a> {
             stop: false,
             reads: vec![],
             resolving: false,
+            in_mapper: false,
             decision: None,
             sources: 0,
             answers: Default::default(),
@@ -255,6 +259,12 @@ impl<'a> Scope<'a> {
     /// from the beginning, so code preceding the question must be idempotent.
     pub fn interrupt(&mut self, question: impl Into<Value>) -> Result<Value> {
         self.ctx.check()?;
+        if self.in_mapper {
+            return Err(Error::new(
+                crate::FailureKind::Invalid,
+                "a mapper cannot interrupt",
+            ));
+        }
         let question = question.into();
         if let Some(answers) = self.answers.as_mut()
             && let Some(answer) = answers.take(&question)
@@ -467,14 +477,20 @@ impl<'a> Scope<'a> {
     ) -> Result<()> {
         self.ctx.check()?;
         if key.is_empty() || key.contains('\u{1f}') {
-            return Err(Error("empty key or reserved path separator".into()));
+            return Err(Error::new(
+                crate::FailureKind::Invalid,
+                "empty key or reserved path separator",
+            ));
         }
         if (self.ctx.input().get(key).is_some() || self.ctx.options.read_only.contains_key(key))
             && self.parent.is_none()
         {
             match self.ctx.options.protection {
                 crate::Protection::Error => {
-                    return Err(Error(format!("cannot write to readonly input key {key}")));
+                    return Err(Error::new(
+                        crate::FailureKind::Policy,
+                        format!("cannot write to readonly input key {key}"),
+                    ));
                 }
                 crate::Protection::Warn => self
                     .ctx

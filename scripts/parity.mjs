@@ -20,7 +20,7 @@ const {
   decisionRecord,
 } = require('footprintjs');
 const { stateAt, readStoredRecord } = require('foottrace');
-assert.equal(require('footprintjs/package.json').version, '15.4.1');
+assert.equal(require('footprintjs/package.json').version, '16.0.0');
 const seed = () =>
   flowChart(
     'seed',

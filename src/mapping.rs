@@ -84,7 +84,7 @@ impl Mapping {
             }
         }
         if let Some(f) = &self.before {
-            for (dest, value) in f(parent)? {
+            for (dest, value) in parent.map_values(|s| f(s))? {
                 child.set(&dest, value)?
             }
         }
@@ -112,7 +112,7 @@ impl Mapping {
             parent.map_field(dest, v.clone(), self.arrays)?;
         }
         if let Some(f) = &self.after {
-            for (dest, value) in f(inner, parent)? {
+            for (dest, value) in parent.map_values(|s| f(inner, s))? {
                 parent.map_field(&dest, value, self.arrays)?
             }
         }
@@ -152,6 +152,13 @@ pub(crate) fn mapped_value(base: &mut Value, patch: Value) {
 }
 
 impl Scope<'_> {
+    fn map_values(&mut self, f: impl FnOnce(&mut Self) -> Result<State>) -> Result<State> {
+        let previous = std::mem::replace(&mut self.in_mapper, true);
+        let result = f(self);
+        self.in_mapper = previous;
+        result.map_err(|e| e.at_callback(&self.ctx))
+    }
+
     /// Run a sequence, fork or runtime-generated child from within a branch.
     /// Only mapped state crosses the boundary. For pausable child graphs use
     /// Flow::subflow_with so the enclosing cursor can be restored.

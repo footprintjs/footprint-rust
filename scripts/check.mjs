@@ -26,9 +26,12 @@ for (const extra of [[], ['--release']]) {
   assert.ok(counts.length);
   assert.ok(counts.every(([, , ...rest]) => rest.every((x) => Number(x) === 0)));
   const total = counts.reduce((n, m) => n + Number(m[1]), 0);
-  assert.ok(total >= 168, 'Rust test inventory shrank');
+  assert.ok(total >= 181, 'Rust test inventory shrank');
   assert.match(result, /another_answer_does_not_allocate_an_index_entry_per_finished_sibling \.\.\. ok/);
   assert.match(result, /completed_siblings_accept_reordered_paths_and_keep_exact_saved_bytes \.\.\. ok/);
+  assert.match(result, /batch_cap_respects_run_limit_and_stops_queued_work \.\.\. ok/);
+  assert.match(result, /retry_keeps_only_final_writes_and_error_in_one_commit \.\.\. ok/);
+  assert.match(result, /pending_resolver_obeys_deadline_and_cancellation \.\.\. ok/);
   assert.match(result, /l04_restart_uses_only_latest_and_base \.\.\. ok/);
   console.log('PASS', total, 'Rust checks', extra.length ? 'release' : 'debug');
 }
@@ -50,7 +53,8 @@ const upstream = run(process.execPath, ['--test', '--test-reporter=tap', '*.test
 assert.match(upstream, /# pass 13\b/);
 assert.match(upstream, /# skipped 0\b/);
 for (const [name, pattern] of [
-  ['b05/check', /PASS B05 FootPrintJS 15\.4\.1/],
+  ['v16', /PASS M 24 release controls/],
+  ['b05/check', /PASS B05 FootPrintJS 16\.0\.0/],
   ['terminal-resume', /PASS JS-06 8 terminal resumes/],
   ['verify', /9\/9 Rust/],
   ['parity', /23\/23 live/],

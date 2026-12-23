@@ -4,7 +4,7 @@ import { binary, json, reference as require } from '../reference.mjs';
 const { flowChart, FlowChartExecutor } = require('footprintjs');
 const { memorySink } = require('foottrace/write');
 const { readStoredRecord, stateAt } = require('foottrace');
-assert.equal(require('footprintjs/package.json').version, '15.4.1');
+assert.equal(require('footprintjs/package.json').version, '16.0.0');
 assert.equal(require('foottrace/package.json').version, '4.3.1');
 const native = binary('fail_fast');
 
@@ -75,4 +75,4 @@ for (const mode of ['full', 'delta']) {
     assert.deepEqual(verify(native({ fast, mode }), fast), expected);
   }
 }
-console.log('PASS B05 FootPrintJS 15.4.1 full and delta, fail-fast and best effort');
+console.log('PASS B05 FootPrintJS 16.0.0 full and delta, fail-fast and best effort');

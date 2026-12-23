@@ -21,16 +21,27 @@ pub enum FailureKind {
     Policy,
 }
 #[derive(Clone, Debug)]
-pub struct RunError(pub String, FailureKind, Option<Duration>);
+pub struct RunError(pub String, FailureKind, Option<Duration>, Option<Box<str>>);
 impl RunError {
     pub fn new(kind: FailureKind, cause: impl Into<String>) -> Self {
-        Self(cause.into(), kind, None)
+        Self(cause.into(), kind, None, None)
+    }
+    pub(crate) fn origin(&self) -> Option<&str> {
+        self.3.as_deref()
+    }
+    pub(crate) fn set_origin(&mut self, stage: &str) {
+        self.3 = Some(stage.into());
     }
     pub fn kind(&self) -> FailureKind {
         self.1
     }
     pub fn throttled(after: Duration) -> Self {
-        Self("throttled".into(), FailureKind::Throttled, Some(after))
+        Self(
+            "throttled".into(),
+            FailureKind::Throttled,
+            Some(after),
+            None,
+        )
     }
     pub fn retry_after(&self) -> Option<Duration> {
         self.2

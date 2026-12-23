@@ -2,7 +2,7 @@
 import { execFileSync } from 'node:child_process';
 import { root } from './reference.mjs';
 const rounds = Number(process.env.ROUNDS ?? 20);
-const tests = ['scale', 'checkpoints', 'items', 'compatibility', 'fail_fast', 'recovery', 'edges', 'observability', 'storage'];
+const tests = ['footprint_rs', 'scale', 'checkpoints', 'items', 'compatibility', 'fail_fast', 'recovery', 'edges', 'observability', 'storage'];
 const build = execFileSync(
   'cargo',
   [
@@ -11,7 +11,8 @@ const build = execFileSync(
     '--offline',
     '--no-run',
     '--message-format=json',
-    ...tests.flatMap((t) => ['--test', t]),
+    '--lib',
+    ...tests.slice(1).flatMap((t) => ['--test', t]),
   ],
   { cwd: root, encoding: 'utf8' }
 );

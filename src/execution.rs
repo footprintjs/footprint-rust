@@ -611,6 +611,7 @@ impl Run {
         for (id, r) in pending.children.drain(..) {
             self.attach_child(ctx, &id, r)?
         }
+        let caught = pending.caught.take();
         pending.mirror_unrecorded(ctx)?;
         if let Some(bundle) = pending.apply(&mut self.state) {
             if !ctx.options.observers.is_empty() {
@@ -620,6 +621,12 @@ impl Run {
                 )
             }
             self.save_bundle(ctx, bundle)?
+        }
+        if let Some(caught) = caught {
+            ctx.emit(
+                crate::EventKind::Error,
+                json!({"stage":caught.0,"caughtInto":caught.1}),
+            );
         }
         Ok(())
     }

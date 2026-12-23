@@ -147,6 +147,9 @@ impl Stage {
         if let Some(o) = &self.outside {
             n["outsideInputs"] = o.clone()
         }
+        if let Some(key) = &self.catch_into {
+            n["catchError"] = json!({"into":key});
+        }
         if self.configured_retry {
             n["retryAttempts"] = json!(self.retry.attempts);
             if let Some(t) = self.retry.timeout {
@@ -186,7 +189,7 @@ impl Flow {
     /// Linked chart description. Native-only constructs have explicit nodes.
     pub fn to_spec(&self) -> Value {
         let mut nodes: Vec<Value> = Vec::new();
-        for step in &self.steps {
+        for (index, step) in self.steps.iter().enumerate() {
             let id = step.id().unwrap_or("fork");
             let mut n = base(id, "stage");
             match step {
@@ -235,6 +238,9 @@ impl Flow {
                         })
                         .collect();
                 }
+            }
+            if let Some(settings) = self.settings.get(&(index + 1)) {
+                settings.describe(&mut n);
             }
             nodes.push(n)
         }

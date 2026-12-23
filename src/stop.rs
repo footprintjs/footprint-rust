@@ -143,6 +143,7 @@ fn stopped(id: &str) -> Error {
 pub(crate) fn dispatch<J, T>(
     root: &Context,
     policy: FailurePolicy,
+    workers: Option<usize>,
     jobs: Vec<J>,
     perform: impl Fn(J, Option<Arc<Branch>>) -> (T, Option<String>) + Send + Sync + 'static,
 ) -> Result<Vec<T>>
@@ -150,7 +151,9 @@ where
     J: Send + 'static,
     T: Send + 'static,
 {
-    let limit = root.options.max_concurrency;
+    let limit = workers
+        .unwrap_or(usize::MAX)
+        .min(root.options.max_concurrency);
     if policy == FailurePolicy::BestEffort {
         return crate::parallel::parallel(limit, jobs, |job| perform(job, None).0);
     }

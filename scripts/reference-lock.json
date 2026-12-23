@@ -1,10 +1,10 @@
 {
-  "js": "15.4.1",
+  "js": "16.0.0",
   "foottrace": "4.3.1",
-  "referenceFiles": "91f385088242e1101cc66dd81666f1c519775498cfa4c966119812c264ad974c",
+  "referenceFiles": "cefaf2c6b440c8d6ac128355c19621203ed33c84b43a7ed5bc92f54458f66260",
   "declarations": {
-    "files": 437,
-    "sha256": "1d14d8ccb921bc7caebcdcc947dd5bf878ff15c18a54dcf2e20f68be9248df50"
+    "files": 454,
+    "sha256": "fe89f8ada1a26d945c752799ca92af12b0c336a3cb76096f80a0a4b626dd0b04"
   },
   "readerDeclarations": {
     "files": 258,

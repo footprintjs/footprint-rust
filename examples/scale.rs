@@ -1,5 +1,8 @@
 //! One complete, checked batch per process. Run with size, wait count and mode.
-use footprint_rs::{Encoding, FailurePolicy, Flow, Options, Outcome, Result};
+//! Optional fourth argument for L04: control, incremental, compare (same pauses), or export.
+#[path = "support/l04/mod.rs"]
+mod l04;
+use footprint_rs::{Encoding, FailurePolicy, Flow, Options, Outcome};
 use serde_json::json;
 use std::{
     sync::{
@@ -55,7 +58,7 @@ fn batch(size: usize, waits: Arc<Vec<usize>>, policy: FailurePolicy, counts: Arc
         })
 }
 
-fn main() -> Result<()> {
+fn main() -> l04::Result<()> {
     let mut args = std::env::args().skip(1);
     let size: usize = args.next().expect("size").parse().unwrap();
     let n: usize = args.next().expect("questions").parse().unwrap();
@@ -80,12 +83,28 @@ fn main() -> Result<()> {
     };
     let counts = Arc::new(Counts::default());
     let f = batch(size, waits.clone(), policy, counts.clone());
+    let storage = args.next();
+    let compare = storage.as_deref() == Some("compare");
+    let export = storage.as_deref() == Some("export");
+    let mut stores = Vec::new();
+    let scratch = storage.as_ref().map(|_| l04::Scratch::new()).transpose()?;
+    if let Some(dir) = &scratch {
+        for method in ["control", "incremental"] {
+            if compare || storage.as_deref() == Some(method) || (export && method == "incremental")
+            {
+                let store = l04::Store::open(&dir.0.join(method), 1, method == "incremental");
+                let lease = store.begin()?;
+                stores.push((method, store, Some(lease)));
+            }
+        }
+        assert!(!stores.is_empty(), "unknown L04 method");
+    }
     let mut bytes = Vec::new();
     let (mut peak, mut traffic, mut save_us, mut resume_us) = (0, 0, 0, 0);
     let start = Instant::now();
     let mut out = f.start(opts.clone())?;
     let start_us = start.elapsed().as_micros();
-    for &i in waits.iter() {
+    for (step, &i) in waits.iter().enumerate() {
         let Outcome::Paused(cp) = out else {
             panic!("missing question {i}")
         };
@@ -93,12 +112,33 @@ fn main() -> Result<()> {
         assert_eq!(counts.outputs.load(Relaxed), 0);
         let t = Instant::now();
         cp.save_into(&mut bytes)?;
+        for (_, store, lease) in &mut stores {
+            assert_eq!(store.save(lease.take().unwrap(), &bytes)?, step as u64 + 1);
+        }
         save_us += t.elapsed().as_micros();
         peak = peak.max(bytes.len());
         traffic += bytes.len();
         drop(cp);
         let t = Instant::now();
+        for (_, store, lease) in &mut stores {
+            if export {
+                assert!(store.export(step as u64 + 1)? == bytes);
+            }
+            if compare {
+                let mut restored = Vec::new();
+                *lease = Some(store.claim(step as u64 + 1, &mut restored)?);
+                assert!(restored == bytes, "different checkpoint at {step}");
+            } else {
+                bytes.clear();
+                *lease = Some(store.claim(step as u64 + 1, &mut bytes)?);
+            }
+        }
         out = f.resume_saved(&bytes, json!(3 * size + i), opts.clone())?;
+        if matches!(out, Outcome::Complete(_)) {
+            for (_, store, lease) in &mut stores {
+                store.finish(lease.take().unwrap())?;
+            }
+        }
         resume_us += t.elapsed().as_micros();
     }
     let r = out.complete()?;
@@ -122,11 +162,12 @@ fn main() -> Result<()> {
     if opts.recording {
         assert_eq!(r.state, r.record.replay()?);
     }
-    println!(
-        "{}",
-        json!({"size":size,"questions":n,"mode":mode,"elapsed_us":elapsed_us,
+    let mut metrics = json!({"size":size,"questions":n,"mode":mode,"elapsed_us":elapsed_us,
         "start_us":start_us,"save_us":save_us,"resume_us":resume_us,
-        "largest_bytes":peak,"total_bytes":traffic})
-    );
+        "largest_bytes":peak,"total_bytes":traffic});
+    for (method, store, _) in stores {
+        metrics[method] = json!(store.stats);
+    }
+    println!("{metrics}");
     Ok(())
 }

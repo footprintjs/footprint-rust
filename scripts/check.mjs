@@ -26,9 +26,10 @@ for (const extra of [[], ['--release']]) {
   assert.ok(counts.length);
   assert.ok(counts.every(([, , ...rest]) => rest.every((x) => Number(x) === 0)));
   const total = counts.reduce((n, m) => n + Number(m[1]), 0);
-  assert.ok(total >= 160, 'Rust test inventory shrank');
+  assert.ok(total >= 168, 'Rust test inventory shrank');
   assert.match(result, /another_answer_does_not_allocate_an_index_entry_per_finished_sibling \.\.\. ok/);
   assert.match(result, /completed_siblings_accept_reordered_paths_and_keep_exact_saved_bytes \.\.\. ok/);
+  assert.match(result, /l04_restart_uses_only_latest_and_base \.\.\. ok/);
   console.log('PASS', total, 'Rust checks', extra.length ? 'release' : 'debug');
 }
 console.log('PASS L03 retained children allocation check');
@@ -38,6 +39,13 @@ const large = JSON.parse(run('cargo', [
 assert.deepEqual([large.size, large.questions, large.mode], [10000, 100, 'delta']);
 assert.ok(large.total_bytes > large.largest_bytes && large.largest_bytes > 0);
 console.log('PASS K04 10000 ordered results, 100 saved resumes and parent replay');
+const l04 = JSON.parse(run('cargo', [
+  'run', '--locked', '--offline', '--release', '--example', 'scale', '--', '10000', '100', 'delta', 'compare',
+]));
+assert.deepEqual([l04.control.bases, l04.incremental.bases, l04.incremental.updates], [100, 1, 99]);
+assert.ok(l04.incremental.written * 10 <= l04.control.written);
+assert.ok(l04.incremental.read + l04.incremental.written < l04.control.read + l04.control.written);
+console.log('PASS L04 100 exact restores, bytes written', l04.control.written, l04.incremental.written);
 const upstream = run(process.execPath, ['--test', '--test-reporter=tap', '*.test.mjs'], runner);
 assert.match(upstream, /# pass 13\b/);
 assert.match(upstream, /# skipped 0\b/);

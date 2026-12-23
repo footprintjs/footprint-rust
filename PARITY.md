@@ -2,17 +2,17 @@
 
 [Crate guide](README.md) · [63-task evidence](../footprint-rust-parity/coverage.md) · [FootPrintJS findings](../footprint-rust-parity/footprintjs-findings.md) · [Fail-fast behavior](FORK-STOP.md)
 
-**Tested versions.** Rust `57353bb` (crate 0.2.0, unpublished), shared cases `16f118e`, FootPrintJS 16.0.0, Foottrace 4.3.1 and Node 24.21.0. The runtime uses Serde and serde_json. The allocation probe uses a development dependency. Node runs the optional reference comparisons.
+**Tested versions.** Rust `9c7f7ac` (crate 0.2.0, unpublished), shared cases `16f118e`, FootPrintJS 16.0.0, Foottrace 4.3.1 and Node 24.21.0. The runtime uses Serde and serde_json. The allocation probe uses a development dependency. Node runs the optional reference comparisons.
 
 ## G05 native matrix
 
-**All six native jobs passed.** The [private G05 run](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51353031765) used [snapshot f1e877c](https://github.com/footprintjs/footprint-rs-g05/commit/f1e877c6a2b8ccfc7dfd65b2fd42e1d3fee983f1). The [saved results](../footprint-rust-parity/m16/platforms.json) include source revisions, host checks, compiler versions, test counts and artifact IDs. The [L04 results](../footprint-rust-parity/g05-results.json) retain the previous run against 15.4.1.
+**All six native jobs passed.** The [private G05 run](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51358792491) used [snapshot fb2e739](https://github.com/footprintjs/footprint-rs-g05/commit/fb2e7393f93cd473486e978cef9fa511cba12656). The [saved results](../footprint-rust-parity/m16/public/platforms.json) include source revisions, host checks, compiler versions, test counts and artifact IDs. See the earlier [internal builder run](../footprint-rust-parity/m16/platforms.json) and [L04 run](../footprint-rust-parity/g05-results.json).
 
 | Runner | Native Rust host | Rust 1.88.0 | Rust 1.100.1 |
 | --- | --- | --- | --- |
-| Ubuntu 24.04 | `x86_64-unknown-linux-gnu` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51353031765/job/158653333535) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51353031765/job/158653333395) |
-| Windows Server 2025 | `x86_64-pc-windows-msvc` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51353031765/job/158653332627) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51353031765/job/158653333168) |
-| macOS 15 | `aarch64-apple-darwin` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51353031765/job/158653333207) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51353031765/job/158653333221) |
+| Ubuntu 24.04 | `x86_64-unknown-linux-gnu` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51358792491/job/158673275666) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51358792491/job/158673274654) |
+| Windows Server 2025 | `x86_64-pc-windows-msvc` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51358792491/job/158673275256) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51358792491/job/158673275476) |
+| macOS 15 | `aarch64-apple-darwin` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51358792491/job/158673275369) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51358792491/job/158673275336) |
 
 Rust 1.100.1 also passed on a local Apple Silicon Mac running macOS 26.7.3. The [earlier negative controls](../footprint-rust-parity/g05-0fb8ced.json) rejected a deliberately incorrect host and compiler version. Rust 1.88 is the declared minimum. The matrix tests two exact releases. Other targets and intermediate releases remain unverified.
 
@@ -20,17 +20,19 @@ The [workflow](scripts/g05.yml) runs in a dedicated private repository on pushes
 
 ## Phase M · FootPrintJS 16
 
-[Release evidence](../footprint-rust-parity/m16/README.md) · [Native checks](src/phase_m.rs) · [Published-package controls](scripts/v16.mjs)
+[Public API checks](../footprint-rust-parity/m16/public/README.md) · [Application tests](tests/phase_m.rs) · [Published-package controls](scripts/v16.mjs)
 
 An uncaught mapper failure now leaves an empty entry at the mount. It cannot publish partial output or start the next step. A completed child stays available for inspection. A mapper cannot ask a question. Queued items acquire their input, emit their handoff and start their time budget when a worker starts them.
 
-Three builder operations are **internal experiments**. They are available only in Rust unit tests while the public API awaits approval.
+Three builder operations are available to callers. See the [working example](README.md#limit-workers-and-recover-from-errors). Both `Flow` and `Stage` support `catch_error`, including a selected single-choice arm. Batch limits and lazy resolution belong to `Flow`.
 
 | Operation | What the tests establish |
 | --- | --- |
 | `catch_error("problem")` | Retain the final attempt's writes and the error together. The step that kept it can clear it on a later successful pass. The record distinguishes the failing child from the recovering mount. Ordinary stages, single-choice branches, mounted children and batches are covered. |
 | `concurrency(2)` | Limit active item handlers independently of the maximum item count. The lower of the per-batch and run limits applies. Preserve input order and stop queued work after a fail-fast failure. |
 | `lazy_subflow_async(...)` | Poll a Rust future only on entry. Cancellation and deadlines interrupt a pending future. Resume resolves the child again and checks its shape. |
+
+Read the [JS recommendations and measurements](../footprint-rust-parity/m16/js-and-shared/README.md) and [proposed shared cases](../footprint-rust-parity/m16/js-and-shared/shared-cases.md).
 
 The typed `Chart` API is unchanged. The tests exercise `Flow`. Rust prepares and validates item graphs and reserves identifiers in advance. The resolver must yield to allow cancellation. A blocking callback can still hold its own worker. The previous Rust rule for an uncaught ordinary stage is unchanged. Its uncommitted writes are discarded.
 
@@ -201,8 +203,8 @@ The [native regressions](tests/compatibility.rs) exercise the public Rust API. T
 
 | Evidence | Observed result |
 | --- | --- |
-| [Local gate](scripts/check.mjs) | Formatting and Clippy with warnings denied passed. **181 Rust checks each in debug and release**, including documentation and compile-fail examples. Zero ignored tests. 13 JS runner checks passed with zero skips. |
-| [Phase M](scripts/v16.mjs) | 13 native tests and 24 JS controls including the new loop, recovery and mapper behavior. |
+| [Local gate](scripts/check.mjs) | Formatting and Clippy with warnings denied passed. **184 Rust checks each in debug and release**, including documentation and compile-fail examples. Zero ignored tests. 13 JS runner checks passed with zero skips. |
+| [Phase M](scripts/v16.mjs) | 15 application tests and 24 JS controls including the new loop, recovery and mapper behavior. |
 | [B05](scripts/b05/check.mjs) | FootPrintJS 16.0.0 paired with native Rust for full and delta recording with fail-fast and best effort. All four combinations passed. Foottrace verified closure, counts and replay. |
 | [Pin](scripts/reference.mjs) | 15 JS entry points and 206 value exports by entry point, plus option defaults, type declaration digests and fixture inputs. Zod declarations are checked statically. |
 | [Common records](scripts/verify.mjs) | Rust 9/9 through the verifier and Foottrace replay. The earlier Swift 9/9 result at `292bb35` used the old pin. This matrix covers Rust. |

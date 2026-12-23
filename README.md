@@ -145,6 +145,41 @@ cargo run --release --locked --example tile_batch -- flow 64 65536
 cargo run --release --locked --example tile_records -- projected delta
 ```
 
+### Pause after a typed computation
+
+The [image review example](examples/image_review.rs) scores 1,000 images
+in a [mounted child](examples/support/review.rs), then asks for approval
+in a separate parent stage. A typed `Chart` borrows slices of the host's
+buffer. Four scoped workers return flags. Only the number processed and
+the number needing review pass back to the parent.
+
+The application owns immutable version IDs and storage. Persist the
+checkpoint string exactly as returned. On restart supply that string,
+the same dataset and encoding, and a boolean answer. The example only
+reopens catalog metadata. A mismatch fails before the approval is applied.
+Use trusted saves. The toy catalog assumes IDs are immutable and cannot
+detect bytes replaced under the same ID.
+
+~~~sh
+echo '{"dataset":"mixed","encoding":"delta"}' | cargo run --locked --example image_review
+node scripts/composition.mjs
+cargo run --locked --release --example review_time
+cargo run --locked --release --example review_alloc
+~~~
+
+The Node check starts fresh Rust processes for both answers. It requires
+the locked sibling runner described below. It compares both engines and
+uses Foottrace to read the parent, its `score` child and that child's
+`chartRecord`. The last is a separate typed record stored as a child field.
+Its stage IDs are local. The example explicitly passes the concurrency
+limit, cancellation token, remaining timeout and recording settings.
+The inner execution has its own stage budget, observers and storage.
+Only counts are projected. A summary cannot reconstruct individual flags.
+
+This supports a clean pause after the work finishes. A crash during
+scoring or duplicate delivery of a saved approval requires separate
+application handling.
+
 ## Work with named state and durable pauses
 
 Use `Flow` when stages need several named inputs, changes to shared state,

@@ -26,7 +26,7 @@ for (const extra of [[], ['--release']]) {
   assert.ok(counts.length);
   assert.ok(counts.every(([, , ...rest]) => rest.every((x) => Number(x) === 0)));
   const total = counts.reduce((n, m) => n + Number(m[1]), 0);
-  assert.ok(total >= 201, 'Rust test inventory shrank');
+  assert.ok(total >= 208, 'Rust test inventory shrank');
   assert.match(result, /another_answer_does_not_allocate_an_index_entry_per_finished_sibling \.\.\. ok/);
   assert.match(result, /completed_siblings_accept_reordered_paths_and_keep_exact_saved_bytes \.\.\. ok/);
   assert.match(result, /public_builders_compose_and_replay_after_lazy_item_failure \.\.\. ok/);
@@ -38,6 +38,7 @@ for (const extra of [[], ['--release']]) {
   assert.match(result, /typed_recovery_uses_the_original_pixels_while_only_counts_replay \.\.\. ok/);
   assert.match(result, /projected_batch_and_typed_recovery_keep_the_original_buffers \.\.\. ok/);
   assert.match(result, /direct_run_errors_share_the_named_stage_recovery_policy \.\.\. ok/);
+  assert.match(result, /saved_review_replays_three_records_without_scoring_again \.\.\. ok/);
   console.log('PASS', total, 'Rust checks', extra.length ? 'release' : 'debug');
 }
 for (const encoding of ['full', 'delta']) {
@@ -81,6 +82,7 @@ for (const [name, pattern] of [
   ['profiles', /PASS 72 capture/],
   ['boundaries', /PASS four JS helper exclusions/],
   ['compatibility', /PASS H04 20 direct probes/],
+  ['composition', /PASS O 4 fresh Rust resumes, 2 automatic approvals, 3 replay layers, JS outcomes/],
   ['items', /PASS I02 1000 items/],
   ['generated', /PASS generated/],
 ]) {

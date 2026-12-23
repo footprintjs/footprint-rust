@@ -1,5 +1,4 @@
-//! Baseline with the existing map_items API. Keep a non-serializable tile
-//! in the application and use a local Serde adapter for the saved score.
+//! Compare recording pixels, an application Serde adapter and a chart projection.
 use footprint_rs::{Chart, Encoding, Options, Result};
 use serde::Serialize;
 use std::time::Instant;
@@ -66,13 +65,29 @@ fn main() -> Result<()> {
             assert_eq!(result.run.state["batch"], serde_json::json!(expected));
             (result.run, elapsed)
         }
-        _ => panic!("pixels | summary"),
+        "projected" => {
+            let chart = Chart::<Vec<Image>>::new().map_items_projected(
+                "batch",
+                |_, image| Ok((count(&image), image)),
+                |items| items.iter().map(|(score, _)| *score).collect::<Vec<_>>(),
+            );
+            let start = Instant::now();
+            let result = chart.run_with(data, options)?;
+            let elapsed = start.elapsed();
+            for (i, (score, image)) in result.output.iter().enumerate() {
+                assert_eq!(*score, expected[i]);
+                assert_eq!(image.0.as_ptr(), addresses[i]);
+            }
+            assert_eq!(result.run.state["batch"], serde_json::json!(expected));
+            (result.run, elapsed)
+        }
+        _ => panic!("pixels | summary | projected"),
     };
     assert_eq!(run.record.replay()?, run.state);
     let bytes = serde_json::to_vec(&run.record).unwrap().len();
     println!(
         "{}",
-        serde_json::json!({"encoding":args[2],"mode":mode,"bytes":bytes,"tiles":expected.len(),"ns":elapsed.as_nanos(),"scores":expected,"summaryRecord":(mode=="summary").then_some(&run.record)})
+        serde_json::json!({"encoding":args[2],"mode":mode,"bytes":bytes,"tiles":expected.len(),"ns":elapsed.as_nanos(),"scores":expected,"summaryRecord":(mode!="pixels").then_some(&run.record)})
     );
     Ok(())
 }

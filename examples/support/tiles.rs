@@ -30,6 +30,11 @@ pub fn sample(
         ..Options::default()
     };
     let chart = Chart::<Vec<&[u8]>>::new().map_items("scores", |i, t| Ok(score(i, t)));
+    let projected = Chart::<Vec<&[u8]>>::new().map_items_projected(
+        "scores",
+        |i, t| Ok(score(i, t)),
+        |scores| scores.to_vec(),
+    );
     let source = data.clone();
     let flow = Flow::new()
         .stage("input", move |s| {
@@ -57,21 +62,26 @@ pub fn sample(
     for i in 0..=iterations {
         let mut record = None;
         let mut scores = None;
-        let mut input = matches!(mode.as_str(), "off" | "delta")
+        let mut input = matches!(mode.as_str(), "off" | "delta" | "projected")
             .then(|| data.iter().map(Vec::as_slice).collect());
         let opts = options.clone();
         let mut opts = Some(opts);
         let mut task = || {
             match mode.as_str() {
                 "plain" => scores = Some(plain(black_box(&data))),
-                "off" | "delta" => {
-                    let result =
-                        chart.run_with(black_box(input.take().unwrap()), opts.take().unwrap())?;
+                "off" | "delta" | "projected" => {
+                    let selected = if mode == "projected" {
+                        &projected
+                    } else {
+                        &chart
+                    };
+                    let result = selected
+                        .run_with(black_box(input.take().unwrap()), opts.take().unwrap())?;
                     scores = Some(result.output);
                     record = Some(result.run);
                 }
                 "flow" => record = Some(flow.run_with(opts.take().unwrap())?),
-                _ => panic!("plain | off | delta | flow"),
+                _ => panic!("plain | off | delta | projected | flow"),
             }
             Ok(())
         };

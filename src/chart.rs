@@ -98,6 +98,49 @@ impl<'a, I: 'a, O: 'a> Chart<'a, I, O> {
             Ok(out)
         })
     }
+    /// Borrow the same input for a stage and its optional fallback.
+    ///
+    /// The fallback receives an owned domain error and runs at most once.
+    /// Only the final value is recorded. Return an enum to distinguish a
+    /// fallback in the record. For a direct [`RunError`](crate::RunError),
+    /// only application, declared and throttled errors are recoverable.
+    /// Other error types are treated as application-defined data.
+    ///
+    /// ```compile_fail
+    /// use footprint_rs::Chart;
+    /// let _ = Chart::<u8>::new().then_recover("read",
+    ///     |value| Ok::<u8, ()>(*value), |_, ()| Ok("wrong type"));
+    /// ```
+    pub fn then_recover<T: Serialize + 'a, E: 'static>(
+        self,
+        id: &str,
+        step: impl Fn(&O) -> std::result::Result<T, E> + Send + Sync + 'a,
+        fallback: impl Fn(&O, E) -> Result<T> + Send + Sync + 'a,
+    ) -> Chart<'a, I, T> {
+        let name = id.to_owned();
+        self.append(Node::new(id, "stage"), move |s, value| {
+            let ctx = s.next(&name)?;
+            let result = match step(&value) {
+                Ok(output) => Ok(output),
+                Err(reason) => {
+                    ctx.check()?;
+                    // Preserve a direct engine error without restricting
+                    // domain enums to types that implement std::error::Error.
+                    if let Some(error) = (&reason as &dyn std::any::Any).downcast_ref::<Error>()
+                        && !error.is_application_failure()
+                    {
+                        return Err(error.clone());
+                    }
+                    fallback(&value, reason)
+                }
+            };
+            ctx.check()?;
+            let output = result?;
+            s.save(&name, ctx, &output)?;
+            Ok(output)
+        })
+    }
+
     /// Retain native objects (including non-serializable ones) on the edge,
     /// recording only a small user-selected description of the result.
     pub fn then_projected<T: 'a, P: Serialize>(
@@ -517,6 +560,38 @@ impl<'a, I: 'a, O: Send + 'a> Chart<'a, I, Vec<O>> {
         id: &str,
         work: impl Fn(usize, O) -> Result<T> + Send + Sync + 'a,
     ) -> Chart<'a, I, Vec<T>> {
+        self.batch(id, work, |s, name, ctx, items| s.save(name, ctx, &items))
+    }
+
+    /// Pass the complete, ordered batch onward and record only its summary.
+    ///
+    /// Workers take ownership of each item. The chart thread borrows all
+    /// results once after a successful batch, including an empty batch.
+    /// Failed or unrecorded batches skip the projection. Only the summary
+    /// can be replayed. Native results need neither Clone nor Serialize.
+    ///
+    /// ```compile_fail
+    /// use footprint_rs::Chart;
+    /// let _ = Chart::<Vec<u32>>::new().map_items_projected("read",
+    ///     |_, x| Ok(x), |wrong: &[String]| wrong.len());
+    /// ```
+    pub fn map_items_projected<T: Send + 'a, P: Serialize>(
+        self,
+        id: &str,
+        work: impl Fn(usize, O) -> Result<T> + Send + Sync + 'a,
+        project: impl Fn(&[T]) -> P + Send + Sync + 'a,
+    ) -> Chart<'a, I, Vec<T>> {
+        self.batch(id, work, move |s, name, ctx, items| {
+            s.save(name, ctx, &project(items))
+        })
+    }
+
+    fn batch<T: Send + 'a>(
+        self,
+        id: &str,
+        work: impl Fn(usize, O) -> Result<T> + Send + Sync + 'a,
+        record: impl Fn(&mut Session<'_>, &str, Context, &[T]) -> Result<()> + Send + Sync + 'a,
+    ) -> Chart<'a, I, Vec<T>> {
         let name = id.to_owned();
         self.append(Node::new(id, "parallelForEach"), move |s, values| {
             let ctx = s.next(&name)?;
@@ -527,7 +602,10 @@ impl<'a, I: 'a, O: Send + 'a> Chart<'a, I, Vec<O>> {
                     ctx.check()?;
                     Ok(t)
                 })?;
-            s.save(&name, ctx, &output)?;
+            ctx.check()?;
+            if ctx.options.recording {
+                record(s, &name, ctx, &output)?;
+            }
             Ok(output)
         })
     }

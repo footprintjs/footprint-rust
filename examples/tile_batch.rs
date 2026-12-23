@@ -1,4 +1,4 @@
-//! Run with plain, off, delta or flow, then tile count and bytes per tile.
+//! Run with plain, off, delta, projected or flow, then tile count and bytes per tile.
 #[path = "support/tiles.rs"]
 mod tiles;
 fn main() -> footprint_rs::Result<()> {

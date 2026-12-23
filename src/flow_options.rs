@@ -174,15 +174,16 @@ impl Scope<'_> {
 }
 
 impl Error {
-    // Only a failure from user code is eligible. Checkpoint corruption, log
-    // failures and engine limits must not be mistaken for application errors.
+    // Shared by the typed and named-state error handlers.
+    pub(crate) fn is_application_failure(&self) -> bool {
+        matches!(
+            self.kind(),
+            FailureKind::Application | FailureKind::Throttled | FailureKind::Declared
+        )
+    }
+
     pub(crate) fn at_callback(mut self, ctx: &Context) -> Self {
-        if self.origin().is_none()
-            && matches!(
-                self.kind(),
-                FailureKind::Application | FailureKind::Throttled | FailureKind::Declared
-            )
-        {
+        if self.origin().is_none() && self.is_application_failure() {
             self.set_origin(logical_id(ctx));
         }
         self

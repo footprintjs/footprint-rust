@@ -53,6 +53,8 @@ cargo run --locked --example inspection
 | Operation | Rust behavior |
 | --- | --- |
 | `then` | Consume the previous output and return a new type through `Result`. |
+| `then_recover` | Borrow the input for a typed calculation and handle a domain error once. |
+| `map_items_projected` | Move items through bounded workers and record one summary of the ordered results. |
 | `then_projected` | Pass the native output along and save only a chosen representation. |
 | `fork` | Borrow one input in two scoped branches and join their different output types. |
 | `branch` | Choose one arm using a predicate. Both arms return the same type. |
@@ -74,18 +76,63 @@ and the projection callback. Use `Execution::output` for the result.
 A batch takes ownership of its input vector. Workers borrow separate output
 slots, so a late worker cannot change the order of results. The application
 can carry native buffers through the chart while recording only a small score.
-The [image example](examples/tile_records.rs) wraps each buffer in a Rust
-type, then uses Serde's `skip` attribute to keep the buffer out of the record.
-Replaying that record gives you the scores. Keep the original images or
-artifact references separately if you need to repeat the calculation.
+The [image example](examples/tile_records.rs) keeps the original pixel
+buffers in memory. Replaying the projected record recovers the scores.
+Keep the original images or stable references if you need them later.
 
-For an application-specific error, handle the Rust `Result` inside the
-stage. The [score example](tests/phase_n.rs) borrows the original images
-and matches a domain error to decide whether a second count makes sense.
-It uses one attempt to access the execution context, checks cancellation
-before recovery and propagates unrecoverable failures. Only the returned
-score is committed. The application can return an enum if a caller needs
-to know whether the fallback ran.
+```rust
+use footprint_rs::{Chart, Error, Result};
+
+struct Image(Vec<u8>);
+enum Problem { Empty, Review(usize) }
+
+fn main() -> Result<()> {
+    let chart = Chart::<Vec<Image>>::new()
+        .map_items_projected(
+            "detect",
+            |_, image| {
+                let count = image.0.iter().filter(|&&p| p >= 128).count();
+                Ok((count, image))
+            },
+            |items| items.iter().map(|(count, _)| *count).collect::<Vec<_>>(),
+        )
+        .then_recover(
+            "score",
+            |items| match items.first() {
+                None => Err(Problem::Empty),
+                Some((0, _)) => Err(Problem::Review(0)),
+                Some((count, _)) => Ok(*count),
+            },
+            |items, problem| match problem {
+                Problem::Review(i) => {
+                    let pixels = &items[i].1.0;
+                    Ok(pixels.iter().filter(|&&p| p > 0).count())
+                }
+                Problem::Empty => Err(Error("no images".into())),
+            },
+        );
+
+    let result = chart.run(vec![Image(vec![0, 1, 2])])?;
+    assert_eq!(result.output, 2);
+    assert_eq!(result.run.state["detect"][0], 0);
+    assert_eq!(result.run.record.replay()?, result.run.state);
+    Ok(())
+}
+```
+
+The projection runs once on the chart thread after the batch succeeds,
+including an empty batch. Turning recording off skips the projection.
+The application keeps the original results in both modes.
+
+The scoring function borrows its input and returns a Rust `Result<T, E>`.
+Its fallback borrows the same input and receives the owned error. A domain
+error can be a plain enum with no Serde or error-trait implementation.
+Its type must be `'static`, so use owned data for error details. For a
+direct `RunError`, the same application, declared and throttled errors
+qualify as for `Flow::catch_error`. Propagate other engine errors directly.
+Cancellation, deadlines and sink errors stop execution. The record
+contains only the final score. Return an enum if a caller needs to know
+whether the fallback ran.
 
 Run the same computation with four workers on generated data. The
 [measurement notes](../footprint-rust-parity/n/README.md) describe what
@@ -95,7 +142,7 @@ each example includes.
 cargo run --release --locked --example tile_batch -- plain 64 65536
 cargo run --release --locked --example tile_batch -- delta 64 65536
 cargo run --release --locked --example tile_batch -- flow 64 65536
-cargo run --release --locked --example tile_records -- summary delta
+cargo run --release --locked --example tile_records -- projected delta
 ```
 
 ## Work with named state and durable pauses

@@ -69,6 +69,35 @@ for fork results. The typed chart accepts closures that borrow local data.
 When `Options::recording` is false, the typed chart skips serialization
 and the projection callback. Use `Execution::output` for the result.
 
+### Large batches and typed errors
+
+A batch takes ownership of its input vector. Workers borrow separate output
+slots, so a late worker cannot change the order of results. The application
+can carry native buffers through the chart while recording only a small score.
+The [image example](examples/tile_records.rs) wraps each buffer in a Rust
+type, then uses Serde's `skip` attribute to keep the buffer out of the record.
+Replaying that record gives you the scores. Keep the original images or
+artifact references separately if you need to repeat the calculation.
+
+For an application-specific error, handle the Rust `Result` inside the
+stage. The [score example](tests/phase_n.rs) borrows the original images
+and matches a domain error to decide whether a second count makes sense.
+It uses one attempt to access the execution context, checks cancellation
+before recovery and propagates unrecoverable failures. Only the returned
+score is committed. The application can return an enum if a caller needs
+to know whether the fallback ran.
+
+Run the same computation with four workers on generated data. The
+[measurement notes](../footprint-rust-parity/n/README.md) describe what
+each example includes.
+
+```sh
+cargo run --release --locked --example tile_batch -- plain 64 65536
+cargo run --release --locked --example tile_batch -- delta 64 65536
+cargo run --release --locked --example tile_batch -- flow 64 65536
+cargo run --release --locked --example tile_records -- summary delta
+```
+
 ## Work with named state and durable pauses
 
 Use `Flow` when stages need several named inputs, changes to shared state,

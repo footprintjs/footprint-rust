@@ -520,20 +520,13 @@ impl<'a, I: 'a, O: Send + 'a> Chart<'a, I, Vec<O>> {
         let name = id.to_owned();
         self.append(Node::new(id, "parallelForEach"), move |s, values| {
             let ctx = s.next(&name)?;
-            let mut out = crate::parallel::parallel(
-                ctx.options.max_concurrency,
-                values.into_iter().enumerate().collect(),
-                |(i, v)| {
+            let output =
+                crate::parallel::map_ordered(ctx.options.max_concurrency, values, |i, v| {
                     ctx.check()?;
                     let t = work(i, v)?;
                     ctx.check()?;
-                    Ok((i, t))
-                },
-            )?
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-            out.sort_by_key(|(i, _)| *i);
-            let output = out.into_iter().map(|(_, x)| x).collect::<Vec<_>>();
+                    Ok(t)
+                })?;
             s.save(&name, ctx, &output)?;
             Ok(output)
         })

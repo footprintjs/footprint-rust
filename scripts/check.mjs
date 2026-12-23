@@ -2,7 +2,7 @@
 import { execFileSync } from 'node:child_process';
 
 import assert from 'node:assert/strict';
-import { checkPin, root, runner } from './reference.mjs';
+import { checkPin, root, runner, trace } from './reference.mjs';
 function run(bin, args, cwd = root) {
   const out = execFileSync(bin, args, {
     cwd,
@@ -26,7 +26,7 @@ for (const extra of [[], ['--release']]) {
   assert.ok(counts.length);
   assert.ok(counts.every(([, , ...rest]) => rest.every((x) => Number(x) === 0)));
   const total = counts.reduce((n, m) => n + Number(m[1]), 0);
-  assert.ok(total >= 184, 'Rust test inventory shrank');
+  assert.ok(total >= 189, 'Rust test inventory shrank');
   assert.match(result, /another_answer_does_not_allocate_an_index_entry_per_finished_sibling \.\.\. ok/);
   assert.match(result, /completed_siblings_accept_reordered_paths_and_keep_exact_saved_bytes \.\.\. ok/);
   assert.match(result, /public_builders_compose_and_replay_after_lazy_item_failure \.\.\. ok/);
@@ -34,7 +34,20 @@ for (const extra of [[], ['--release']]) {
   assert.match(result, /retry_keeps_only_final_writes_and_error_in_one_commit \.\.\. ok/);
   assert.match(result, /pending_resolver_obeys_deadline_and_cancellation \.\.\. ok/);
   assert.match(result, /l04_restart_uses_only_latest_and_base \.\.\. ok/);
+  assert.match(result, /ordered_slots_move_each_input_once_even_if_the_first_worker_finishes_late \.\.\. ok/);
+  assert.match(result, /typed_recovery_uses_the_original_pixels_while_only_counts_replay \.\.\. ok/);
   console.log('PASS', total, 'Rust checks', extra.length ? 'release' : 'debug');
+}
+for (const encoding of ['full', 'delta']) {
+  const [pixels, summary] = ['pixels', 'summary'].map(mode => JSON.parse(run('cargo', [
+    'run', '--locked', '--offline', '--release', '--example', 'tile_records', '--', mode, encoding,
+  ])));
+  assert.equal(summary.tiles, 32);
+  assert.equal(new Set(summary.scores).size, 32);
+  assert.deepEqual(summary.scores, pixels.scores);
+  assert.ok(summary.bytes * 20 <= pixels.bytes);
+  assert.deepEqual(trace.stateAt(summary.summaryRecord, 0).state.batch, summary.scores);
+  console.log('PASS N typed batch', encoding, pixels.bytes, summary.bytes);
 }
 console.log('PASS L03 retained children allocation check');
 const large = JSON.parse(run('cargo', [

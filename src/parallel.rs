@@ -64,29 +64,25 @@ impl ItemBatch {
     }
 }
 
-// Workers borrow a read-only view. The receiver observes actual completion order.
-// Always join every handle, including after a panic, before releasing the parent.
-pub(crate) fn parallel<T: Send, U: Send>(
+// Share the work queue, not the outputs. The iterator assigns each worker
+// its owned input and, for ordered mapping, its exclusive output slot.
+fn for_each_job<T: Send>(
     limit: usize,
-    jobs: Vec<T>,
-    perform: impl Fn(T) -> U + Sync,
-) -> Result<Vec<U>> {
-    let (tx, rx) = mpsc::channel();
+    jobs: impl ExactSizeIterator<Item = T> + Send,
+    perform: impl Fn(T) + Sync,
+) -> Result<()> {
     let workers_count = limit.min(jobs.len());
-    let jobs = &std::sync::Mutex::new(jobs.into_iter());
+    let jobs = &std::sync::Mutex::new(jobs);
     thread::scope(|scope| {
         let mut workers = vec![];
         for _ in 0..workers_count {
-            let tx = tx.clone();
             let perform = &perform;
             let worker = thread::Builder::new()
                 .spawn_scoped(scope, move || {
                     loop {
                         let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).next();
                         let Some(job) = job else { break };
-                        if tx.send(perform(job)).is_err() {
-                            break;
-                        }
+                        perform(job);
                     }
                 })
                 .map_err(|e| Error(e.to_string()))?;
@@ -100,9 +96,48 @@ pub(crate) fn parallel<T: Send, U: Send>(
             return Err(Error("fork worker panicked".into()));
         }
         Ok(())
+    })
+}
+
+// Other fan-outs still observe completion order.
+pub(crate) fn parallel<T: Send, U: Send>(
+    limit: usize,
+    jobs: Vec<T>,
+    perform: impl Fn(T) -> U + Sync,
+) -> Result<Vec<U>> {
+    let (tx, rx) = mpsc::channel();
+    for_each_job(limit, jobs.into_iter(), |job| {
+        let _ = tx.send(perform(job));
     })?;
     drop(tx);
     Ok(rx.into_iter().collect())
+}
+
+// A successful batch has exactly one result per input. No per-item channel
+// messages, reorder buffer or Clone bound. Wait for every worker on failure.
+pub(crate) fn map_ordered<T: Send, U: Send>(
+    limit: usize,
+    values: Vec<T>,
+    work: impl Fn(usize, T) -> Result<U> + Sync,
+) -> Result<Vec<U>> {
+    let mut slots: Vec<Option<U>> = std::iter::repeat_with(|| None).take(values.len()).collect();
+    let first = std::sync::Mutex::new(None);
+    let jobs = values.into_iter().enumerate().zip(slots.iter_mut());
+    for_each_job(limit, jobs, |((index, item), slot)| {
+        match work(index, item) {
+            Ok(output) => *slot = Some(output),
+            Err(error) => {
+                first.lock().unwrap().get_or_insert(error);
+            }
+        }
+    })?;
+    if let Some(error) = first.into_inner().unwrap() {
+        return Err(error);
+    }
+    Ok(slots
+        .into_iter()
+        .map(|v| v.expect("each worker filled its assigned slot"))
+        .collect())
 }
 
 impl Run {

@@ -2,21 +2,29 @@
 
 [Crate guide](README.md) · [63-task evidence](../footprint-rust-parity/coverage.md) · [FootPrintJS findings](../footprint-rust-parity/footprintjs-findings.md) · [Fail-fast behavior](FORK-STOP.md)
 
-**Tested versions.** Rust `0fb8ced` (crate 0.2.0, unpublished), shared cases `850b84c`, FootPrintJS 15.4.1, Foottrace 4.3.1 and Node 24.21.0. The runtime uses Serde and serde_json. The allocation probe uses a development dependency. Node runs the optional reference comparisons.
+**Tested versions.** Rust `c3c582b` (crate 0.2.0, unpublished), shared cases `850b84c`, FootPrintJS 15.4.1, Foottrace 4.3.1 and Node 24.21.0. The runtime uses Serde and serde_json. The allocation probe uses a development dependency. Node runs the optional reference comparisons.
 
 ## G05 native matrix
 
-**All six native jobs passed.** [Private workflow run](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51248271859) at snapshot [a3bc36a](https://github.com/footprintjs/footprint-rs-g05/commit/a3bc36a975f1205c372672bbe1fb657958dbf6ca). Each link below opens a job log. The [saved verification summary](../footprint-rust-parity/g05-results.json) records the exact source revisions, job identifiers and common test results. The [previous verification](../footprint-rust-parity/g05-1631bd9.json) covers the earlier Rust implementation on the same JS reference.
+**All six native jobs passed.** [Private workflow run](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51258837799) at snapshot [78c7207](https://github.com/footprintjs/footprint-rs-g05/commit/78c720723ba055779675e3c559fd2e1baf47f0e0). Each link below opens a job log. The [saved verification summary](../footprint-rust-parity/g05-results.json) records the exact source revisions, job identifiers and common test results. The [previous verification](../footprint-rust-parity/g05-0fb8ced.json) covers the earlier Rust implementation on the same JS reference.
 
 | Runner OS | Native Rust host | Rust 1.88.0 | Rust 1.100.1 |
 | --- | --- | --- | --- |
-| Ubuntu 24.04.5 LTS | `x86_64-unknown-linux-gnu` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51248271859/job/158301081264) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51248271859/job/158301080870) |
-| Microsoft Windows Server 2025 10.0.26100 Datacenter | `x86_64-pc-windows-msvc` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51248271859/job/158301081173) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51248271859/job/158301081311) |
-| macOS 15.8.3 24H241 | `aarch64-apple-darwin` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51248271859/job/158301081141) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51248271859/job/158301081302) |
+| Ubuntu 24.04.5 LTS | `x86_64-unknown-linux-gnu` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51258837799/job/158335780449) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51258837799/job/158335779962) |
+| Microsoft Windows Server 2025 10.0.26100 Datacenter | `x86_64-pc-windows-msvc` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51258837799/job/158335779886) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51258837799/job/158335779736) |
+| macOS 15.8.3 24H241 | `aarch64-apple-darwin` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51258837799/job/158335779441) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51258837799/job/158335779856) |
 
-Rust 1.100.1 also passed on a local Apple Silicon Mac running macOS 26.7.3. Local negative controls rejected a deliberately incorrect host and compiler version. Rust 1.88 is the declared minimum. The matrix tests two exact releases. Other targets and intermediate releases remain unverified.
+Rust 1.100.1 also passed on a local Apple Silicon Mac running macOS 26.7.3. The [earlier negative controls](../footprint-rust-parity/g05-0fb8ced.json) rejected a deliberately incorrect host and compiler version. Rust 1.88 is the declared minimum. The matrix tests two exact releases. Other targets and intermediate releases remain unverified.
 
 The [workflow](scripts/g05.yml) runs in a dedicated private repository on pushes to its main branch or manual dispatch. It checks a source-only snapshot, with no automatic sync from the development repositories. Its jobs install the locked dependencies, verify the native host and toolchain, then run the checks below with 256 generated cases and 20 stress rounds. Logs, the result summary and any reduced failing cases are retained as job artifacts for 14 days.
+
+## L04 independent checkpoint updates
+
+The [native Rust experiment](examples/support/l04/mod.rs) lives in the [scale example](examples/scale.rs) and [tests](tests/l04.rs). Ordinary saves and the public API are unchanged. The [design](L04-DESIGN.md) and [measurements](../footprint-rust-parity/l04/README.md) describe one initial save with later updates that each refer directly to that base.
+
+On one Mac, 10,000 items with 100 approvals wrote a median **11.51 MB instead of 642.99 MB** to local files. All six paired runs cut writes by over 98%. Combined reads and writes fell by 48.6% between medians. Reading the base raised read traffic by 1.0% and peak process memory grew 6.2%. Total time fell from 10.062 s to 9.621 s between medians, but only two pairs ran faster. Smaller batches showed higher costs. Use ordinary saves by default.
+
+All six native jobs ran 168 Rust checks in each of debug and release, verified 100 byte-exact recoveries and passed 20 stress rounds. [Six standalone exports](../footprint-rust-parity/l04/exchange.log) resumed on the original reader locally. [24 new JS comparisons](../footprint-rust-parity/l04/js/checkpoints.log) matched on the pinned version. JS-05 and JS-07 still reproduce there.
 
 ## L01–L03 saved resume
 

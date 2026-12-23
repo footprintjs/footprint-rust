@@ -153,8 +153,64 @@ has `id` and `isError`. A failed best-effort branch also has an empty JSON
 destination. Add a final sequential stage to map from child state instead.
 The full child state remains available through `run.children`.
 
-`parallel_for_each` caps admitted items. `Options::max_concurrency` bounds
-workers per fan-out. Nested fan-outs have their own worker sets.
+### Limit workers and recover from errors
+
+`parallel_for_each` caps the number of items admitted. Chain `.concurrency(2)`
+to run up to two items at a time. The run's lower limit still applies. Each
+nested batch has its own workers. The factory builds each admitted chart in
+advance, so put work that has side effects inside a stage.
+
+The example loads a scoring chart only when it is needed. The second item
+fails. The batch stops, the next stage reads the saved error, and replay
+shows which item failed.
+
+```rust
+use footprint_rs::{Error, FailurePolicy, Flow, Mapping, Result};
+use serde_json::json;
+
+fn main() -> Result<()> {
+    let flow = Flow::new()
+        .stage("load", |s| s.set("scores", json!([8, -1, 9])))
+        .parallel_for_each("check", "scores", "results", 3, FailurePolicy::FailFast, |_, _| {
+            Ok(Flow::new().lazy_subflow_async(
+                "score",
+                || async {
+                    Ok(Flow::new().stage("validate", |s| {
+                        let value = s.integer("input")?;
+                        if value < 0 {
+                            return Err(Error("negative score".into()));
+                        }
+                        s.set("value", value)
+                    }))
+                },
+                Mapping::fields(&[("input", "item")], &[("value", "value")]),
+            ))
+        })
+        .concurrency(2)
+        .catch_error("problem")
+        .stage("finish", |s| {
+            let accepted = s.peek("problem").is_none();
+            s.set("accepted", accepted)
+        });
+
+    let run = flow.run()?;
+    assert_eq!(run.state["accepted"], false);
+    assert_eq!(run.state["problem"]["stageId"], "check~1/score/validate");
+    assert_eq!(run.state["problem"]["caughtBy"], "check");
+    assert_eq!(run.record.replay()?, run.state);
+    Ok(())
+}
+```
+
+Use `catch_error` on a stage, a single-choice arm, a mount or a batch. A
+stage keeps its final attempt's writes and the error together. A later success
+clears only its own error. Pick a separate top-level error key. Pauses,
+cancellation, deadlines and storage failures still propagate. Best-effort
+batches already handle individual failures and leave null slots.
+
+A lazy resolver is called again on resume and must produce the same graph.
+It runs on the current worker. A pending future must yield so the worker
+can observe cancellation and deadlines. Mappers remain synchronous.
 
 ### Resume a batch
 

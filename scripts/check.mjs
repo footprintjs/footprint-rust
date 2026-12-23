@@ -26,9 +26,10 @@ for (const extra of [[], ['--release']]) {
   assert.ok(counts.length);
   assert.ok(counts.every(([, , ...rest]) => rest.every((x) => Number(x) === 0)));
   const total = counts.reduce((n, m) => n + Number(m[1]), 0);
-  assert.ok(total >= 181, 'Rust test inventory shrank');
+  assert.ok(total >= 184, 'Rust test inventory shrank');
   assert.match(result, /another_answer_does_not_allocate_an_index_entry_per_finished_sibling \.\.\. ok/);
   assert.match(result, /completed_siblings_accept_reordered_paths_and_keep_exact_saved_bytes \.\.\. ok/);
+  assert.match(result, /public_builders_compose_and_replay_after_lazy_item_failure \.\.\. ok/);
   assert.match(result, /batch_cap_respects_run_limit_and_stops_queued_work \.\.\. ok/);
   assert.match(result, /retry_keeps_only_final_writes_and_error_in_one_commit \.\.\. ok/);
   assert.match(result, /pending_resolver_obeys_deadline_and_cancellation \.\.\. ok/);

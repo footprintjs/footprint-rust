@@ -1,5 +1,5 @@
-//! Native counterparts to scripts/v16.mjs. Exercise both record encodings.
-use crate::*;
+//! Exercise the public crate as an application would. See scripts/v16.mjs.
+use footprint_rs::*;
 use serde_json::json;
 use std::{
     sync::{
@@ -512,4 +512,66 @@ fn caught_error_respects_redaction_and_readonly_state() -> Result<()> {
         assert!(flow.run_with(opts.input(json!({"problem":true}))).is_err());
     }
     Ok(())
+}
+
+#[test]
+fn public_builders_compose_and_replay_after_lazy_item_failure() -> Result<()> {
+    for options in modes() {
+        let flow = seed()
+            .parallel_for_each(
+                "jobs",
+                "items",
+                "results",
+                4,
+                FailurePolicy::FailFast,
+                |_, i| {
+                    Ok(Flow::new().lazy_subflow_async(
+                        "load",
+                        move || async move {
+                            if i == 1 {
+                                return Err(Error("not available".into()));
+                            }
+                            Ok(Flow::new().stage("score", |s| s.set("ok", true)))
+                        },
+                        Mapping::fields(&[], &[("ok", "ok")]),
+                    ))
+                },
+            )
+            .catch_error("problem")
+            .concurrency(1)
+            .stage("handle", |s| {
+                let cause = s.read("problem.stageId")?.clone();
+                s.set("failed", cause)
+            });
+        let r = flow.run_with(options)?;
+        assert_eq!(r.state["failed"], "jobs~1/load");
+        assert_eq!(r.state["problem"]["caughtBy"], "jobs");
+        assert!(!r.state.contains_key("results"));
+        assert_eq!(r.children["jobs~0"].state["ok"], true);
+        assert!(!r.children.contains_key("jobs~2"));
+        assert_eq!(r.record.replay()?, r.state);
+    }
+    Ok(())
+}
+
+#[test]
+fn duplicate_catches_and_invalid_limits_fail_before_work() {
+    let duplicate = Flow::new()
+        .stage("never", |_| panic!("invalid chart ran"))
+        .catch_error("first")
+        .catch_error("second");
+    assert!(duplicate.run().is_err());
+    let f = || {
+        Flow::new().parallel_for_each(
+            "each",
+            "items",
+            "out",
+            1,
+            FailurePolicy::FailFast,
+            |_, _| panic!("invalid batch ran"),
+        )
+    };
+    assert!(f().catch_error("x").catch_error("y").run().is_err());
+    assert!(f().concurrency(0).validate().is_err());
+    assert!(f().concurrency(1).catch_error("problem").validate().is_ok());
 }

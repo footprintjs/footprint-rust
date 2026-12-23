@@ -1,7 +1,5 @@
 //! Optional step settings. Absence leaves existing graphs and checkpoints unchanged.
-#[cfg(test)]
-use super::{Child, Mapping, Stage};
-use super::{Flow, Step};
+use super::{Child, Flow, Mapping, Stage, Step};
 use crate::{Context, Error, FailureKind, Result, Scope};
 use serde_json::{Value, json};
 
@@ -23,11 +21,16 @@ impl Settings {
     }
 }
 
-#[cfg(test)]
 impl Flow {
     /// Keep the preceding step's application error in state after its retries.
-    /// The next step can read it. Success clears only that step's own error.
-    pub(crate) fn catch_error(mut self, key: &str) -> Self {
+    /// The next step can read `message`, `name`, `category`, `stageId` and
+    /// `caughtBy` under this key. A successful pass clears its own error.
+    ///
+    /// Use once after a stage, subflow or batch. Choose a separate top-level
+    /// key for the error. A batch using best effort already contains ordinary
+    /// item failures. Pauses, cancellation, deadlines and storage failures
+    /// still propagate. Use [`Stage::catch_error`] for a single-choice arm.
+    pub fn catch_error(mut self, key: &str) -> Self {
         if let Some(Step::Stage(stage)) = self.steps.last_mut() {
             stage.set_catch(key);
         } else {
@@ -36,16 +39,25 @@ impl Flow {
         }
         self
     }
-    /// Limit simultaneous item executions for the preceding parallel_for_each.
-    /// The run's own worker limit is always respected.
-    pub(crate) fn concurrency(mut self, workers: usize) -> Self {
+
+    /// Limit simultaneous item executions for the preceding [`Flow::parallel_for_each`].
+    ///
+    /// The limit must be positive. The smaller of this value and
+    /// [`crate::Options::max_concurrency`] applies. This leaves the batch size
+    /// and result order unchanged. Child factories can run before workers start.
+    pub fn concurrency(mut self, workers: usize) -> Self {
         let options = self.settings.entry(self.steps.len()).or_default();
         options.duplicate |= options.limit.replace(workers).is_some();
         self
     }
-    /// Resolve on the current worker only when reached. The future is polled
-    /// again from scratch on resume and must yield the same child graph.
-    pub(crate) fn lazy_subflow_async<F>(
+
+    /// Resolve a child on the current worker only when its mount is reached.
+    ///
+    /// Restoring a paused child calls the resolver again. It must return
+    /// the same graph. The worker checks cancellation and deadlines between
+    /// polls, so the future must yield during waits. Supply any async runtime
+    /// required by the future. The input and output mappers stay synchronous.
+    pub fn lazy_subflow_async<F>(
         mut self,
         id: &str,
         resolve: impl Fn() -> F + Send + Sync + 'static,
@@ -68,10 +80,12 @@ impl Flow {
     }
 }
 
-#[cfg(test)]
 impl Stage {
     /// Keep an application error on an ordinary stage or a single-choice branch.
-    pub(crate) fn catch_error(mut self, key: &str) -> Self {
+    ///
+    /// Follows [`Flow::catch_error`]. A fork or selector branch cannot write
+    /// this error into its parent. Validation rejects those placements.
+    pub fn catch_error(mut self, key: &str) -> Self {
         self.set_catch(key);
         self
     }
@@ -94,7 +108,7 @@ pub(super) fn check_key(key: &str) -> Result<()> {
 impl Flow {
     pub(super) fn validate_settings(&self) -> Result<()> {
         for (&position, options) in &self.settings {
-            let step = self.steps.get(position.wrapping_sub(1));
+            let step = position.checked_sub(1).and_then(|i| self.steps.get(i));
             if options.duplicate {
                 return Err(Error("duplicate step option".into()));
             }

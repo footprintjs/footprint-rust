@@ -2,21 +2,27 @@
 
 [Crate guide](README.md) · [63-task evidence](../footprint-rust-parity/coverage.md) · [FootPrintJS findings](../footprint-rust-parity/footprintjs-findings.md) · [Fail-fast behavior](FORK-STOP.md)
 
-**Tested versions.** Rust `1390867` (crate 0.2.0, unpublished), shared cases `16f118e`, FootPrintJS 16.0.0, Foottrace 4.3.1 and Node 24.21.0. The runtime uses Serde and serde_json. The allocation probe uses a development dependency. Node runs the optional reference comparisons.
+**Tested versions.** Rust `3f7394e` (crate 0.2.0, unpublished), shared cases `16f118e`, FootPrintJS 16.0.0, Foottrace 4.3.1 and Node 24.21.0. The runtime uses Serde and serde_json. The allocation probe uses a development dependency. Node runs the optional reference comparisons.
 
 ## G05 native matrix
 
-All six [private G05 jobs](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51502787442) passed on the [source snapshot](https://github.com/footprintjs/footprint-rs-g05/commit/5decb94c2a02ccbdfdd2bf6c8847b9e7d253ed40). The snapshot matched all 140 expected paths, modes and Git blob IDs. Each job passed 220 Rust checks in debug and 220 in release, 20 stress rounds, nine shared replays, 23 live comparisons, 256 generated cases and 24 FootPrintJS 16 controls. Phase P covered 12 range resumes, four final decisions, four simulated worker failures and eight incompatible plans on each host. [Saved jobs](../footprint-rust-parity/p/platforms.json) · [Previous Phase O run](../footprint-rust-parity/o/native/platforms.json)
+All six [private G05 jobs](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51512937776) passed on the [source snapshot](https://github.com/footprintjs/footprint-rs-g05/commit/cd69df47ded5ac5ef88b3c43c04d252ee7025177). The snapshot matched all 143 expected paths, modes and Git blob IDs. Each job passed 225 Rust checks in debug and 225 in release, 20 stress rounds, nine shared replays, 23 live comparisons, 256 generated cases and 24 FootPrintJS 16 controls. The four workload controls, eight modes and changed-plan recovery ran in both builds on each host. Only the local Mac ran the real-data timings. [Saved jobs](../footprint-rust-parity/q/platforms.json) · [Previous Phase P run](../footprint-rust-parity/p/platforms.json)
 
 | Runner | Native Rust host | Rust 1.88.0 | Rust 1.100.1 |
 | --- | --- | --- | --- |
-| Ubuntu 24.04 | `x86_64-unknown-linux-gnu` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51502787442/job/159165201603) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51502787442/job/159165202023) |
-| Windows Server 2025 | `x86_64-pc-windows-msvc` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51502787442/job/159165201798) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51502787442/job/159165201983) |
-| macOS 15 | `aarch64-apple-darwin` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51502787442/job/159165201978) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51502787442/job/159165201946) |
+| Ubuntu 24.04 | `x86_64-unknown-linux-gnu` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51512937776/job/159198439595) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51512937776/job/159198439238) |
+| Windows Server 2025 | `x86_64-pc-windows-msvc` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51512937776/job/159198439598) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51512937776/job/159198439564) |
+| macOS 15 | `aarch64-apple-darwin` | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51512937776/job/159198439600) | [Passed](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51512937776/job/159198439521) |
 
 Rust 1.100.1 also passed on a local Apple Silicon Mac running macOS 26.7.3. The [earlier negative controls](../footprint-rust-parity/g05-0fb8ced.json) rejected a deliberately incorrect host and compiler version. Rust 1.88 is the declared minimum. The matrix tests two exact releases. Other targets and intermediate releases remain unverified.
 
 The [workflow](scripts/g05.yml) runs in a dedicated private repository on pushes to its main branch or manual dispatch. It checks a source-only snapshot, with no automatic sync from the development repositories. Its jobs install the locked dependencies, verify the native host and toolchain, then run the checks below with 256 generated cases and 20 stress rounds. Logs, the result summary and any reduced failing cases are retained as job artifacts for 14 days.
+
+## Phase Q · Worker count and save frequency
+
+The [native experiment](examples/workloads.rs) compares the same computation in plain Rust and in Flow. The [small checks](tests/phase_q.rs) run on every target. On one Mac, a single worker suited the cheap image rows. Four workers helped the large document scan. Changing grouping based on recent timings increased the number of saves. The proposed automatic rule missed its worst-case requirement, with large variation even between equivalent plans. Retain the existing defaults and preserve the selected group size through resume.
+
+[Measurements](../footprint-rust-parity/q/README.md) · [Timing controls](../footprint-rust-parity/q/CONTROLS.md) · [JS and shared test recommendations](../footprint-rust-parity/q/JS-AND-SHARED.md)
 
 ## Phase P · Select range execution
 
@@ -223,7 +229,7 @@ The [native regressions](tests/compatibility.rs) exercise the public Rust API. T
 
 | Evidence | Observed result |
 | --- | --- |
-| [Local gate](scripts/check.mjs) | Formatting and Clippy with warnings denied passed. **220 Rust checks each in debug and release**, including documentation and compile-fail examples. Zero ignored tests. 13 JS runner checks passed with zero skips. |
+| [Local gate](scripts/check.mjs) | Formatting and Clippy with warnings denied passed. **225 Rust checks each in debug and release**, including documentation and compile-fail examples. Zero ignored tests. 13 JS runner checks passed with zero skips. |
 | [Phase M](scripts/v16.mjs) | 15 application tests and 24 JS controls including the new loop, recovery and mapper behavior. |
 | [B05](scripts/b05/check.mjs) | FootPrintJS 16.0.0 paired with native Rust for full and delta recording with fail-fast and best effort. All four combinations passed. Foottrace verified closure, counts and replay. |
 | [Pin](scripts/reference.mjs) | 15 JS entry points and 206 value exports by entry point, plus option defaults, type declaration digests and fixture inputs. Zod declarations are checked statically. |
@@ -235,7 +241,8 @@ The [native regressions](tests/compatibility.rs) exercise the public Rust API. T
 | [Generated cases](scripts/generated.mjs) | Seeds 1–256 passed. Three malformed charts rejected. Twelve approvals, twelve masked failures and twelve nested forks with a join passed. All twelve terminal-fork variants now agree with JS-04 and preserve child state. |
 | [Image workflow](scripts/composition.mjs) | Approval, rejection and automatic completion match FootPrintJS in both encodings. Four fresh Rust resumes preserve the score child. The parent, child and typed records replay through Foottrace. |
 | [Workload adapter](scripts/strategy.mjs) | New processes recover all four groups through the existing checkpoint format. Both answers, worker failure, a change of policy with the same plan and rejection of a different plan are covered in full and delta mode. |
-| [Stress](scripts/stress.mjs) | 20 consecutive rounds across unit tests, phases M to P, typed API, scale, checkpoints, items, compatibility, fail-fast, recovery, edges, observability and storage. A hang or failure stops the run. |
+| [Workload comparisons](tests/phase_q.rs) | Independent counts for four computations, eight execution choices, byte and replay limits, invalid JSON and a restart with a changed plan. |
+| [Stress](scripts/stress.mjs) | 20 consecutive rounds across unit tests, phases M to Q, typed API, scale, checkpoints, items, compatibility, fail-fast, recovery, edges, observability and storage. A hang or failure stops the run. |
 | [Independent JS probe](../footprint-rust-parity/reproduce.mjs) | Exit 1 on 15.3.0 for JS-01 and JS-03. Exit 0 on 15.4.0, 15.4.1 and 16.0.0. All six JS-02 modes passed on all four releases. JS-04 is the documented branch-table behavior in [PR 322](https://github.com/footprintjs/footPrint/pull/322). |
 
 Counts overlap. The test gate checks the named supported cases and expected differences. A green run cannot establish full equivalence. The [task ledger](../footprint-rust-parity/coverage.md) lists 19 verified tasks and 44 native implementations or host decisions. The standalone JS defect probes are local checks.

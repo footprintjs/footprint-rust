@@ -254,6 +254,14 @@ that ran before publication, so handle external effects separately.
 See the [image example](examples/strategy.rs) and its
 [fresh-process test](scripts/strategy.mjs).
 
+Worker count and save frequency are independent choices. For example, a
+single range can use four scoped threads, and a recovery group can run on
+the calling thread. The [workload benchmark](examples/workloads.rs) and
+[small controls](tests/phase_q.rs) compare both choices. Run the controls
+with `cargo test --locked --test phase_q`. The local experiment samples
+only pure work. Never run a payment, upload or other side effect twice to
+estimate its cost. Keep the selected range size for the whole run.
+
 ## Work with named state and durable pauses
 
 Use `Flow` when stages need several named inputs, changes to shared state,

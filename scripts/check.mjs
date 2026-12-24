@@ -26,7 +26,7 @@ for (const extra of [[], ['--release']]) {
   assert.ok(counts.length);
   assert.ok(counts.every(([, , ...rest]) => rest.every((x) => Number(x) === 0)));
   const total = counts.reduce((n, m) => n + Number(m[1]), 0);
-  assert.ok(total >= 220, 'Rust test inventory shrank');
+  assert.ok(total >= 225, 'Rust test inventory shrank');
   assert.match(result, /another_answer_does_not_allocate_an_index_entry_per_finished_sibling \.\.\. ok/);
   assert.match(result, /completed_siblings_accept_reordered_paths_and_keep_exact_saved_bytes \.\.\. ok/);
   assert.match(result, /public_builders_compose_and_replay_after_lazy_item_failure \.\.\. ok/);
@@ -40,6 +40,9 @@ for (const extra of [[], ['--release']]) {
   assert.match(result, /direct_run_errors_share_the_named_stage_recovery_policy \.\.\. ok/);
   assert.match(result, /saved_review_replays_three_records_without_scoring_again \.\.\. ok/);
   assert.match(result, /changed_plan_is_rejected_before_any_more_work \.\.\. ok/);
+  assert.match(result, /workload_controls_match_independent_counts_and_replay \.\.\. ok/);
+  assert.match(result, /recovery_rejects_a_different_plan_then_replays_with_the_original \.\.\. ok/);
+  console.log('PASS Q 4 workloads, 8 modes and changed-plan recovery', extra.length ? 'release' : 'debug');
   console.log('PASS', total, 'Rust checks', extra.length ? 'release' : 'debug');
 }
 for (const encoding of ['full', 'delta']) {

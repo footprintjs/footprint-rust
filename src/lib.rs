@@ -41,6 +41,7 @@ mod scope;
 mod stop;
 pub use delivery::{Delivery, Flush, OnError, SinkStats};
 mod storage;
+pub mod strategy;
 pub use storage::{Address, IndexedSink, StoredLog, StoredRecord};
 mod sinks;
 pub use sinks::{FileSink, MemorySink, Sink};

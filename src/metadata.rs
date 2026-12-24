@@ -92,6 +92,7 @@ impl TimeBudget {
                 Step::Mount(_, Child::Ready(child), ..) => self.walk(child, &format!("{name}/")),
                 Step::Mount(..) => self.unknown(name, "lazy-subflow"),
                 Step::Each(..) => self.unknown(name, "items"),
+                Step::Workload(..) => self.unknown(name, "workload"),
                 Step::Stage(s) => {
                     let c = self.cost(name, &s.retry);
                     self.add(c)
@@ -195,6 +196,10 @@ impl Flow {
             match step {
                 Step::Stage(s) => n = s.spec(),
                 Step::Pause(..) => n["isPausable"] = json!(true),
+                Step::Workload(_, work) => {
+                    n["isPausable"] = json!(true);
+                    n["execution"] = work.describe();
+                }
                 Step::Loop(_, target, _) => n["loopTarget"] = json!(target),
                 Step::Each(..) => {
                     n["type"] = json!("fork");

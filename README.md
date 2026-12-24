@@ -180,6 +180,80 @@ This supports a clean pause after the work finishes. A crash during
 scoring or duplicate delivery of a saved approval requires separate
 application handling.
 
+### Choose how much work to save at a time
+
+The opt-in `strategy` module applies to a named range of work. Ordinary
+stages keep their existing behavior. An application supplies an immutable
+dataset version and a count. The same callback can receive the whole range
+or one group at a time. When a group finishes, the host saves the checkpoint
+and returns its progress payload to continue. Human questions belong in a
+separate step.
+
+```rust
+use footprint_rs::{Flow, Options, Outcome, Result};
+use footprint_rs::strategy::{CheckpointStore, Execution, MemoryStore, WorkloadInfo};
+
+fn main() -> Result<()> {
+    let mut data = WorkloadInfo::new("images-v1", 1_000);
+    data.bytes_per_item = Some(16_384);
+    data.max_replay = Some(250);
+    let flow = Flow::new()
+        .execution(Execution::auto().batch_threshold(1_000)
+            .batch_size(250).max_memory_mb(64))
+        .workload("score", data, |s, range| {
+            // Read and process this slice from the host's versioned source.
+            s.set("processed", range.end)
+        })?;
+
+    let mut store = MemoryStore::default();
+    let mut leg = flow.start(Options::default())?;
+    while let Outcome::Paused(point) = leg {
+        assert_eq!(point.paused_stage_id, "score");
+        store.save(&point)?;
+        let saved = store.load()?.unwrap();
+        leg = flow.resume(saved, point.pause_data, Options::default())?;
+    }
+    assert_eq!(leg.complete()?.state["processed"], 1_000);
+    Ok(())
+}
+```
+
+`strategy::Execution` configures a workload. The existing top-level
+`Execution<T>` still represents a typed chart result.
+
+The trial defaults choose direct up through 1,000 inexpensive items when
+they fit. More items, an expensive flag, a tight replay bound or a tight
+estimated size select groups of up to 250. A single group needs no
+intermediate save. A known per-item byte bound enables a 64 MiB target.
+An explicit budget requires the estimate. The estimate covers the active
+input window. A caller holding an entire image collection still owns it.
+Read only the selected range to reduce peak memory.
+
+Use `Execution::direct()` or `Execution::batched(100)` to force a plan.
+Explicit memory and replay bounds still apply. `Execution::custom` accepts
+a strategy or closure. Register a custom plan's matching versioned
+`ExecutionAdapter` with `.adapter(...)`. Its callback must run exactly once
+on success. The [consumer tests](tests/phase_p.rs) show these options.
+Call `config.select(&data)` to preview a plan. Selection runs when building
+a stage, so keep the strategy deterministic. Inspect the saved choice in
+the stage's node details.
+
+Use `FileStore::new(path)` for a single trusted checkpoint slot on disk or
+implement `CheckpointStore` for a different host. Give each run a separate
+location. A failed save must stop advancement. On restart, rebuild the flow,
+load the last verified save and acknowledge that exact progress. A changed
+plan, dataset version or count fails validation before restored work starts.
+For example, auto and forced grouping can resume one another when both
+selected the same size. Keep source versions immutable and bump the workflow
+revision when the processing code changes.
+
+Each group is one stage visit and counts against run limits. The last group
+continues directly to the next stage. The host decides when to retire the
+last save and how to prevent duplicate answers. Recovery may repeat a group
+that ran before publication, so handle external effects separately.
+See the [image example](examples/strategy.rs) and its
+[fresh-process test](scripts/strategy.mjs).
+
 ## Work with named state and durable pauses
 
 Use `Flow` when stages need several named inputs, changes to shared state,

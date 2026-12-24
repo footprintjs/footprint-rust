@@ -333,6 +333,7 @@ enum Step {
     Mount(String, Child, Box<Mapping>),
     Each(String, String, String, usize, Factory, FailurePolicy),
     Pause(String, Handler<Option<Value>>, Resume),
+    Workload(String, Box<crate::strategy::Workload>),
 }
 impl Step {
     fn id(&self) -> Option<&str> {
@@ -343,7 +344,8 @@ impl Step {
             | Self::Loop(id, ..)
             | Self::Mount(id, ..)
             | Self::Each(id, ..)
-            | Self::Pause(id, ..) => Some(id),
+            | Self::Pause(id, ..)
+            | Self::Workload(id, ..) => Some(id),
             Self::Fork(..) => None,
         }
     }
@@ -384,6 +386,10 @@ impl Step {
                 n.details = Some(json!({"source":source,"into":into,"maxBranches":max}));
             }
             Self::Pause(..) => n.kind = "pausable".into(),
+            Self::Workload(_, work) => {
+                n.kind = "workload".into();
+                n.details = Some(work.describe());
+            }
         }
         n
     }
@@ -596,6 +602,10 @@ impl Flow {
         ));
         self
     }
+    pub(crate) fn add_workload(mut self, id: &str, work: crate::strategy::Workload) -> Self {
+        self.steps.push(Step::Workload(id.into(), Box::new(work)));
+        self
+    }
     pub fn pausable(
         mut self,
         id: &str,
@@ -766,6 +776,7 @@ impl Flow {
                 Some(
                     Step::Mount(..)
                         | Step::Pause(..)
+                        | Step::Workload(..)
                         | Step::Stage(..)
                         | Step::Decide(..)
                         | Step::Fork(..)
@@ -979,6 +990,30 @@ impl Flow {
                             .position(|s| s.id() == Some(target))
                             .ok_or_else(|| Error("loop target missing".into()))?;
                         continue;
+                    }
+                }
+                Step::Workload(id, work) => {
+                    let answer = if let Some(address) = resume.take() {
+                        if address.split('#').next() != Some(format!("{prefix}{id}").as_str()) {
+                            return Err(Error("workload address mismatch".into()));
+                        }
+                        m.root
+                            .at(&address)
+                            .emit(crate::EventKind::Resume, Value::Null);
+                        Some(
+                            m.answer
+                                .take()
+                                .ok_or_else(|| Error("missing workload acknowledgement".into()))?,
+                        )
+                    } else {
+                        None
+                    };
+                    let ctx = m.next(prefix, id)?;
+                    if let Some(progress) = work.advance(run, &ctx, answer)? {
+                        ctx.emit(crate::EventKind::Pause, Value::Null);
+                        m.pause(format!("{prefix}{id}"), progress);
+                        m.capture(pc, run, ctx.id);
+                        return Ok(());
                     }
                 }
                 Step::Pause(id, ask, continue_with) => {

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::{hint::black_box, sync::Arc, thread, time::Instant};
 
 pub type Counts = [u64; 4];
-const TOTAL: Key<Counts> = Key::new("counts");
+pub(super) const TOTAL: Key<Counts> = Key::new("counts");
 
 #[derive(Clone, Copy, Deserialize, Serialize, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -18,7 +18,7 @@ pub enum Family {
     Docs,
 }
 
-fn add(total: &mut Counts, delta: Counts) {
+pub(super) fn add(total: &mut Counts, delta: Counts) {
     for (sum, count) in total.iter_mut().zip(delta) {
         *sum += count;
     }

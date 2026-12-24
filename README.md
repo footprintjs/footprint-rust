@@ -262,6 +262,15 @@ with `cargo test --locked --test phase_q`. The local experiment samples
 only pure work. Never run a payment, upload or other side effect twice to
 estimate its cost. Keep the selected range size for the whole run.
 
+The [worker pool experiment](examples/pools.rs) compares scoped threads
+with four reusable workers on identical ranges. The [consumer](examples/support/pool.rs)
+shares immutable rows through `Arc`. Each worker returns counts, and only
+the stage writes the complete result. Dropping the host closes the queues
+and joins the workers. Run `cargo test --locked --test phase_r` for the
+[recovery and failure controls](tests/phase_r.rs). The experiment assumes
+bounded, independent work. A stuck callback can block its caller and
+shutdown. The pool is private to the example.
+
 ## Work with named state and durable pauses
 
 Use `Flow` when stages need several named inputs, changes to shared state,

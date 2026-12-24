@@ -3,44 +3,13 @@
 //! order to run only the separate recovery experiment.
 #[path = "support/workloads.rs"]
 mod bench;
-use bench::{Case, Counts, Family, MODES, Mode, replay_limit};
+#[path = "support/datasets.rs"]
+mod datasets;
+use bench::{Case, MODES, Mode, replay_limit};
+use datasets::{Dataset, read_rows};
 use footprint_rs::strategy::WorkloadInfo;
-use serde::Deserialize;
 use serde_json::json;
 use std::{env, fs, path::Path, sync::Arc, time::Instant};
-
-#[derive(Deserialize)]
-struct Prefix {
-    n: usize,
-    expected: Counts,
-}
-#[derive(Deserialize)]
-struct Dataset {
-    family: Family,
-    cases: Vec<Prefix>,
-    bytes: usize,
-    max_row: usize,
-    sha256: String,
-}
-
-fn read_rows(path: &Path) -> std::io::Result<Vec<Vec<u8>>> {
-    let bytes = fs::read(path)?;
-    let mut input = bytes.as_slice();
-    let mut rows = Vec::new();
-    while !input.is_empty() {
-        let Some((header, body)) = input.split_first_chunk::<4>() else {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        };
-        input = body;
-        let n = u32::from_le_bytes(*header) as usize;
-        if n == 0 || n > input.len() {
-            return Err(std::io::ErrorKind::InvalidData.into());
-        }
-        rows.push(input[..n].to_vec());
-        input = &input[n..];
-    }
-    Ok(rows)
-}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().collect();

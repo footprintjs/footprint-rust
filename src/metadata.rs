@@ -189,6 +189,20 @@ impl Flow {
     }
     /// Linked chart description. Native-only constructs have explicit nodes.
     pub fn to_spec(&self) -> Value {
+        self.build_spec(false)
+    }
+
+    // A child continues the nesting of its parent's linked prefix. Forks
+    // sometimes fold into the previous node, so this is an upper bound.
+    pub(super) fn exceeds_link_depth(&self, remaining: usize) -> bool {
+        self.steps.len() > remaining
+            || self.steps.iter().enumerate().any(|(i, step)| {
+                matches!(step, Step::Mount(_, Child::Ready(child), ..)
+                if child.exceeds_link_depth(remaining - i - 1))
+            })
+    }
+
+    pub(super) fn build_spec(&self, flat: bool) -> Value {
         let mut nodes: Vec<Value> = Vec::new();
         for (index, step) in self.steps.iter().enumerate() {
             let id = step.id().unwrap_or("fork");
@@ -214,7 +228,7 @@ impl Flow {
                     n["subflowId"] = json!(id);
                     n["subflowName"] = json!(id);
                     if let Child::Ready(child) = c {
-                        n["subflowStructure"] = child.to_spec()
+                        n["subflowStructure"] = child.build_spec(flat)
                     } else {
                         n["isLazy"] = json!(true)
                     }
@@ -252,6 +266,12 @@ impl Flow {
                 settings.describe(&mut n);
             }
             nodes.push(n)
+        }
+        if flat {
+            if let (Some(budget), Some(first)) = (self.budget, nodes.first_mut()) {
+                first["budgetMs"] = json!(ms(budget))
+            }
+            return Value::Array(nodes);
         }
         let mut head = Value::Null;
         for mut node in nodes.into_iter().rev() {

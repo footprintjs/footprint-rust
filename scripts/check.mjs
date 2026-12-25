@@ -26,7 +26,7 @@ for (const extra of [[], ['--release']]) {
   assert.ok(counts.length);
   assert.ok(counts.every(([, , ...rest]) => rest.every((x) => Number(x) === 0)));
   const total = counts.reduce((n, m) => n + Number(m[1]), 0);
-  assert.ok(total >= 240, 'Rust test inventory shrank');
+  assert.ok(total >= 249, 'Rust test inventory shrank');
   assert.match(result, /another_answer_does_not_allocate_an_index_entry_per_finished_sibling \.\.\. ok/);
   assert.match(result, /completed_siblings_accept_reordered_paths_and_keep_exact_saved_bytes \.\.\. ok/);
   assert.match(result, /public_builders_compose_and_replay_after_lazy_item_failure \.\.\. ok/);
@@ -53,6 +53,11 @@ for (const extra of [[], ['--release']]) {
   assert.match(result, /validation_matches_replay_for_valid_and_malformed_bundles \.\.\. ok/);
   assert.match(result, /single_pending_mapper_edit_survives_a_child_pause \.\.\. ok/);
   console.log('PASS S compact writes, replay validation, allocation limit and child resume', extra.length ? 'release' : 'debug');
+  assert.match(result, /saved_mapper_edits_keep_null_delete_and_user_objects_distinct \.\.\. ok/);
+  assert.match(result, /ambiguous_legacy_edits_stop_before_resume \.\.\. ok/);
+  assert.match(result, /long_linear_checkpoints_load_resume_and_reject_changed_charts \.\.\. ok/);
+  assert.match(result, /long_item_charts_survive_a_saved_batch_pause \.\.\. ok/);
+  console.log('PASS checkpoint recovery, pending edits, legacy saves and long charts', extra.length ? 'release' : 'debug');
   console.log('PASS', total, 'Rust checks', extra.length ? 'release' : 'debug');
 }
 for (const encoding of ['full', 'delta']) {

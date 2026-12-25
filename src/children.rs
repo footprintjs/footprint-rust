@@ -81,7 +81,7 @@ impl ChildSession {
         let p = self.waiting.as_ref().expect("matched");
         if p.settings != Checkpoint::settings(&opts)
             || p.revision != opts.revision
-            || p.chart != f.checkpoint_shape()
+            || !f.matches_checkpoint_shape(&p.chart)
         {
             return Err(Error("child revision mismatch".into()));
         }

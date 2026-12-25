@@ -507,7 +507,7 @@ pub(crate) fn drive_with(
             {
                 return Err(Error("checkpoint settings or revision mismatch".into()));
             }
-            if chart.is_none_or(|c| p.chart != c.checkpoint_shape()) || p.frames.is_empty() {
+            if chart.is_none_or(|c| !c.matches_checkpoint_shape(&p.chart)) || p.frames.is_empty() {
                 return Err(Error("checkpoint chart mismatch".into()));
             }
             machine.count.store(p.execution_count, Ordering::Relaxed);

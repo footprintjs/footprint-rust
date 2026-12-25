@@ -24,7 +24,9 @@ Native Rust now keeps one edit inline, reserves smaller write lists, copies only
 
 [Measurements against the previous build and plain Rust](../footprint-rust-parity/s/README.md) · [All cases](../footprint-rust-parity/s/RESULTS.md) · [Cross-version resumes](../footprint-rust-parity/s/exchange.log) · [Open checkpoint issues](../footprint-rust-parity/s/FINDINGS.md)
 
-Two older limits remain. A 128-stage chain followed by an approval can save a checkpoint that exceeds the reader's nesting limit. An explicit parent null set in an input mapper can disappear after saving a child pause. Complete that write in a preceding stage to preserve it.
+### Checkpoint repairs after Phase S
+
+The [regressions](tests/checkpoint_recovery.rs) cover pending nulls, deletions, mixed values, multiple pauses, 1,024 sequential stages, a nested child, a suspended batch and altered checkpoint data. Three [legacy saves](tests/checkpoint_fixtures) came from the original `bc88b1e` writer. The new reader can restore the recorded edits and the earlier linked chart. It rejects an ambiguous unrecorded edit before resuming. See [upgrade guidance](README.md#upgrading-saved-runs). The measurements above refer to the earlier Phase S build.
 
 ## Phase R · Reusable worker experiment
 

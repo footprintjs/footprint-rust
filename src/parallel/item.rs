@@ -41,7 +41,7 @@ impl Job {
         let (i, name, flow, item) = job;
         let saved = batch.waiting.remove(&i);
         let ctx = if let Some(wait) = &saved {
-            if wait.shape != flow.checkpoint_shape()
+            if !flow.matches_checkpoint_shape(&wait.shape)
                 || wait.address.split('#').next() != Some(format!("{prefix}{name}").as_str())
                 || m.frames.is_empty()
                 || m.answer.is_none()

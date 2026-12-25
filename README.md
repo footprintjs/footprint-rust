@@ -455,6 +455,23 @@ and enforce exclusive ownership when moving a checkpoint between processes.
 `ChildSession` checks the implementation name, occurrence and wait revision.
 The host must atomically claim a saved wait if multiple processes could resume it.
 
+### Upgrading saved runs
+
+Upgrade the readers before the writers. A checkpoint now stores explicit
+operations when a pending parent edit sets JSON null or deletes a field.
+Older saves can recover that distinction from their write trace. If that
+trace is absent, loading stops with an `ambiguous legacy checkpoint edit`
+error. Return to an earlier unambiguous save or use the original in-memory
+run if it is still available. The missing distinction cannot be recovered
+from the saved bytes alone.
+
+Long sequences use ordered arrays inside the private checkpoint. Public
+`to_spec()` and `graph()` still return linked descriptions. Older readers
+can reject the new pending edits or chart layout. The reader still limits
+JSON nesting for application data and nested structures. This change does
+not recover an older file that already exceeds that limit. See the
+[recovery tests](tests/checkpoint_recovery.rs) for examples.
+
 Use a stable per-operation key with `reconciled_call`. A confirmed absence
 permits a retry. A completed or uncertain send blocks another send with that
 key, including after a saved restart. Save the receipt before pausing, or put

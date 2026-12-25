@@ -230,6 +230,28 @@ impl Record {
     pub fn replay(&self) -> Result<State> {
         self.after(self.commit_log.len())
     }
+    /// Validation needs no copy of the final state. For flat replacements
+    /// and deletes the root is always an object and no verb depends on the
+    /// previous value. Delegate complex paths and errors to ordinary replay.
+    pub(crate) fn validate_replay(&self) -> Result<()> {
+        for bundle in &self.commit_log {
+            for row in &bundle.trace {
+                let independent = match row.verb {
+                    Verb::Delete => true,
+                    Verb::Set => {
+                        bundle.overwrite.contains_key(&row.path)
+                            || bundle.redacted_paths.contains(&row.path)
+                    }
+                    Verb::Merge | Verb::Append => false,
+                };
+                if !independent || row.path.contains('\u{1f}') {
+                    return self.replay().map(drop);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Number of commits to include. Zero returns the initial state.
     pub fn after(&self, count: usize) -> Result<State> {
         if count > self.commit_log.len() {
@@ -368,5 +390,42 @@ impl crate::Journal {
                     .is_some_and(|paths| paths.iter().any(|p| p == path))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_replay_tests {
+    use super::*;
+
+    #[test]
+    fn validation_matches_replay_for_valid_and_malformed_bundles() {
+        for (path, verb, value) in [
+            ("a", "set", json!(1)),
+            ("missing", "set", json!(2)),
+            ("a", "append", json!([2])),
+            ("a", "merge", json!({"x":1})),
+            ("a", "delete", Value::Null),
+            ("a\u{1f}x", "set", json!({"x":1})),
+            ("a\u{1f}x", "delete", Value::Null),
+        ] {
+            for base in [
+                json!({}),
+                json!({"a":2}),
+                json!({"a":[1]}),
+                json!({"a":{"x":0}}),
+            ] {
+                for masked in [true, false] {
+                    let paths = if masked { vec![path] } else { vec![] };
+                    let rec: Record = serde_json::from_value(json!({
+                        "initialState":base,
+                        "commitLog":[{"runtimeStageId":"step#0","trace":[{"path":path,"verb":verb}],
+                            "overwrite":{"a":value},"updates":{"a":value},"redactedPaths":paths}]
+                    }))
+                    .unwrap();
+                    let reference = rec.replay().map(drop).map_err(|e| e.to_string());
+                    assert_eq!(rec.validate_replay().map_err(|e| e.to_string()), reference);
+                }
+            }
+        }
     }
 }

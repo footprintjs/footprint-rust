@@ -1,31 +1,30 @@
-//! Batches can contain thousands of short write traces. JSON has no length
-//! hint, so a normal Vec reserves space for four writes on the first push.
-//! Size the common one- and two-write traces exactly, keeping ordinary growth
-//! for longer traces. The elements still use Write's wire representation.
-use crate::Write;
-use serde::de::{Deserializer, SeqAccess, Visitor};
-use std::fmt;
+//! JSON gives no length hint. Avoid reserving four large items when a
+//! child record or write trace contains just one or two entries.
+use serde::de::{Deserialize, Deserializer, SeqAccess, Visitor};
+use std::{fmt, marker::PhantomData};
 
-pub(super) fn read_trace<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Write>, D::Error> {
-    struct Trace;
-    impl<'de> Visitor<'de> for Trace {
-        type Value = Vec<Write>;
+pub(super) fn read_short<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<T>, D::Error> {
+    struct Short<T>(PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Short<T> {
+        type Value = Vec<T>;
         fn expecting(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt.write_str("a sequence of writes")
+            fmt.write_str("a sequence")
         }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut input: A) -> Result<Vec<Write>, A::Error> {
+        fn visit_seq<A: SeqAccess<'de>>(self, mut input: A) -> Result<Vec<T>, A::Error> {
             let Some(first) = input.next_element()? else {
                 return Ok(Vec::new());
             };
             let Some(second) = input.next_element()? else {
                 return Ok(vec![first]);
             };
-            let mut writes = vec![first, second];
-            while let Some(write) = input.next_element()? {
-                writes.push(write);
+            let mut items = vec![first, second];
+            while let Some(item) = input.next_element()? {
+                items.push(item);
             }
-            Ok(writes)
+            Ok(items)
         }
     }
-    d.deserialize_seq(Trace)
+    d.deserialize_seq(Short(PhantomData))
 }

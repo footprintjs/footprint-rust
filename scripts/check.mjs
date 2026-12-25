@@ -26,7 +26,7 @@ for (const extra of [[], ['--release']]) {
   assert.ok(counts.length);
   assert.ok(counts.every(([, , ...rest]) => rest.every((x) => Number(x) === 0)));
   const total = counts.reduce((n, m) => n + Number(m[1]), 0);
-  assert.ok(total >= 233, 'Rust test inventory shrank');
+  assert.ok(total >= 240, 'Rust test inventory shrank');
   assert.match(result, /another_answer_does_not_allocate_an_index_entry_per_finished_sibling \.\.\. ok/);
   assert.match(result, /completed_siblings_accept_reordered_paths_and_keep_exact_saved_bytes \.\.\. ok/);
   assert.match(result, /public_builders_compose_and_replay_after_lazy_item_failure \.\.\. ok/);
@@ -48,6 +48,11 @@ for (const extra of [[], ['--release']]) {
   assert.match(result, /error_and_panic_drain_siblings_before_pool_reuse \.\.\. ok/);
   assert.match(result, /simultaneous_submissions_keep_separate_replies \.\.\. ok/);
   console.log('PASS R pool reuse, shutdown, errors, concurrent callers and recovery', extra.length ? 'release' : 'debug');
+  assert.match(result, /flat_verification_does_not_materialize_replaced_arrays \.\.\. ok/);
+  assert.match(result, /short_logs_and_single_writes_keep_compact_storage \.\.\. ok/);
+  assert.match(result, /validation_matches_replay_for_valid_and_malformed_bundles \.\.\. ok/);
+  assert.match(result, /single_pending_mapper_edit_survives_a_child_pause \.\.\. ok/);
+  console.log('PASS S compact writes, replay validation, allocation limit and child resume', extra.length ? 'release' : 'debug');
   console.log('PASS', total, 'Rust checks', extra.length ? 'release' : 'debug');
 }
 for (const encoding of ['full', 'delta']) {

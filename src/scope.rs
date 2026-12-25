@@ -2,7 +2,8 @@ use crate::{
     Attempt, Bundle, Context, Error, Result, Retry, State, Stream, Verb, Write, check_name,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+mod changes;
+use changes::Changes;
 
 /// A stage reads its pending writes before the committed state.
 pub struct Scope<'a> {
@@ -25,7 +26,7 @@ pub struct Scope<'a> {
 #[derive(Default, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Pending {
     // None is a deletion. Some(Value::Null) is a present JSON null.
-    changes: BTreeMap<String, Option<Value>>,
+    changes: Changes,
     pub bundle: Option<Bundle>,
     pub stop: bool,
     pub question: Option<Value>,
@@ -105,6 +106,13 @@ impl<'a> Scope<'a> {
                     true
                 }
             });
+            // Full records with no masks are ready after net-change filtering.
+            if self.ctx.options.encoding == crate::Encoding::Full
+                && self.hidden.is_empty()
+                && self.ctx.options.redacted_keys.is_empty()
+            {
+                return self.pending;
+            }
             for row in &mut b.trace {
                 if row.verb == Verb::Set
                     && self.ctx.options.encoding == crate::Encoding::Delta
@@ -133,9 +141,11 @@ impl<'a> Scope<'a> {
                     }
                 }
             }
-            for fields in [&mut b.overwrite, &mut b.updates] {
-                for (k, v) in fields {
-                    crate::inspect::mask_field(k, v, &self.hidden);
+            if !self.hidden.is_empty() {
+                for fields in [&mut b.overwrite, &mut b.updates] {
+                    for (k, v) in fields {
+                        crate::inspect::mask_field(k, v, &self.hidden);
+                    }
                 }
             }
         }
@@ -310,13 +320,15 @@ impl<'a> Scope<'a> {
         Ok(())
     }
     pub fn batch_array(&mut self, key: &str, update: impl FnOnce(&mut Vec<Value>)) -> Result<()> {
-        let mut arr = self
+        let old = self
             .read(key)?
             .as_array()
-            .ok_or_else(|| Error(format!("expected array {key}")))?
-            .clone();
+            .ok_or_else(|| Error(format!("expected array {key}")))?;
+        // A single push is common. Reserve that slot with the working copy.
+        let mut arr = Vec::with_capacity(old.len() + 1);
+        arr.extend_from_slice(old);
         update(&mut arr);
-        self.set(key, arr)
+        self.set(key, Value::Array(arr))
     }
     pub fn set_path(&mut self, path: &str, mut value: Value) -> Result<()> {
         let mut parts = path.split('.');
@@ -368,7 +380,7 @@ impl<'a> Scope<'a> {
         self.parent.into_iter().chain(std::iter::once(self.base))
     }
     pub(crate) fn changed_keys(&self) -> impl Iterator<Item = &String> {
-        self.pending.changes.keys()
+        self.pending.changes.iter().map(|(k, _)| k)
     }
     fn lookup(&self, key: &str) -> Option<&Value> {
         match self.pending.changes.get(key) {
@@ -454,11 +466,12 @@ impl<'a> Scope<'a> {
     }
 
     pub fn append(&mut self, key: &str, tail: Vec<Value>) -> Result<()> {
-        let mut values = self
+        let old = self
             .read(key)?
             .as_array()
-            .ok_or_else(|| Error(format!("{key} is not an array")))?
-            .clone();
+            .ok_or_else(|| Error(format!("{key} is not an array")))?;
+        let mut values = Vec::with_capacity(old.len() + tail.len());
+        values.extend_from_slice(old);
         values.extend_from_slice(&tail);
         self.write(
             key,
@@ -511,7 +524,7 @@ impl<'a> Scope<'a> {
         if let Some(b) = &mut self.pending.bundle {
             // A second change to one path or a copy from the parent needs the full
             // new value. A tail or patch alone would be relative to the wrong base.
-            let repeated = self.pending.changes.contains_key(key);
+            let repeated = self.pending.changes.get(key).is_some();
             if repeated {
                 b.trace.retain(|row| row.path != key);
                 b.overwrite.remove(key);
@@ -524,8 +537,23 @@ impl<'a> Scope<'a> {
             }
             match verb {
                 Verb::Set => {
-                    b.overwrite
-                        .insert(key.into(), value.clone().expect("set value"));
+                    // Keep the full new array for live reads, but clone only
+                    // its tail into a delta. An unfinished input mapper can
+                    // be saved before finalize, so preserve its original set.
+                    let next = value.as_ref().expect("set value");
+                    let payload = if !self.in_mapper
+                        && self.ctx.options.encoding == crate::Encoding::Delta
+                        && let Value::Array(current) = next
+                        && let Some(old) = self.base.get(key).and_then(Value::as_array)
+                        && current.len() > old.len()
+                        && current.starts_with(old)
+                    {
+                        verb = Verb::Append;
+                        Value::Array(current[old.len()..].to_vec())
+                    } else {
+                        next.clone()
+                    };
+                    b.overwrite.insert(key.into(), payload);
                 }
                 Verb::Merge => {
                     b.updates.insert(key.into(), delta.expect("merge patch"));
@@ -534,6 +562,9 @@ impl<'a> Scope<'a> {
                     b.overwrite.insert(key.into(), delta.expect("append tail"));
                 }
                 Verb::Delete => {}
+            }
+            if b.trace.is_empty() {
+                b.trace.reserve_exact(1);
             }
             b.trace.push(Write {
                 path: key.into(),
@@ -544,7 +575,7 @@ impl<'a> Scope<'a> {
                 derivation: None,
             });
         }
-        self.pending.changes.insert(key.into(), value);
+        self.pending.changes.insert(key, value);
         self.checkpoint()
     }
 }
@@ -614,13 +645,7 @@ impl Pending {
     }
 
     pub fn apply(self, state: &mut State) -> Option<Bundle> {
-        for (key, change) in self.changes {
-            if let Some(value) = change {
-                state.insert(key, value);
-            } else {
-                state.remove(&key);
-            }
-        }
+        self.changes.apply(state);
         self.bundle
     }
 
@@ -629,7 +654,7 @@ impl Pending {
         // A read-only branch still has a commit and a repeat phase. Creating
         // empty containers would change live state without a replayable write.
         if self.changes.is_empty()
-            || (self.changes.values().all(Option::is_none)
+            || (self.changes.iter().all(|(_, v)| v.is_none())
                 && parent.get("runs").and_then(|r| r.get(branch)).is_none())
         {
             return Ok(self.bundle);

@@ -96,6 +96,7 @@ pub struct Run {
 #[serde(rename_all = "camelCase")]
 pub struct Record {
     pub initial_state: State,
+    #[serde(deserialize_with = "records::read_short")]
     pub commit_log: Vec<Bundle>,
 }
 
@@ -103,7 +104,7 @@ pub struct Record {
 #[serde(rename_all = "camelCase")]
 pub struct Bundle {
     pub runtime_stage_id: String,
-    #[serde(deserialize_with = "records::read_trace")]
+    #[serde(deserialize_with = "records::read_short")]
     pub trace: Vec<Write>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub overwrite: State,

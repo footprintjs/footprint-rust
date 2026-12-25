@@ -192,9 +192,13 @@ impl Flow {
         let mut nodes: Vec<Value> = Vec::new();
         for (index, step) in self.steps.iter().enumerate() {
             let id = step.id().unwrap_or("fork");
-            let mut n = base(id, "stage");
+            let mut n = if let Step::Stage(s) = step {
+                s.spec()
+            } else {
+                base(id, "stage")
+            };
             match step {
-                Step::Stage(s) => n = s.spec(),
+                Step::Stage(_) => {}
                 Step::Pause(..) => n["isPausable"] = json!(true),
                 Step::Workload(_, work) => {
                     n["isPausable"] = json!(true);

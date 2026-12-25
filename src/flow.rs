@@ -641,7 +641,11 @@ impl Flow {
         self.checkpoint_shape()
     }
     pub(crate) fn checkpoint_shape(&self) -> Value {
-        json!({"nodes":self.nodes(),"schema":self.schema,"budget":self.budget,"spec":self.to_spec(),"projections":self.projections.keys().collect::<Vec<_>>()})
+        // to_spec already owns a JSON tree. Move it instead of asking
+        // json! to serialize a second copy of every linked node.
+        let mut shape = json!({"nodes":self.nodes(),"schema":self.schema,"budget":self.budget,"spec":null,"projections":self.projections.keys().collect::<Vec<_>>()});
+        shape["spec"] = self.to_spec();
+        shape
     }
     pub fn validate(&self) -> Result<()> {
         self.validate_settings()?;
@@ -1078,20 +1082,24 @@ impl Flow {
                             if let Some(bundle) = seed.apply(&mut inner.state)
                                 && !bundle.trace.is_empty()
                             {
-                                child_context.at(&ctx.id).emit(
-                                    crate::EventKind::Commit,
-                                    json!({"writes":bundle.trace,"seed":true}),
-                                );
+                                if !child_context.options.observers.is_empty() {
+                                    child_context.at(&ctx.id).emit(
+                                        crate::EventKind::Commit,
+                                        json!({"writes":bundle.trace,"seed":true}),
+                                    );
+                                }
                                 inner.record.commit_log.push(bundle)
                             }
                             inner.state.clone()
                         };
                         child_context.bind(flow, inputs.clone())?;
-                        ctx.emit(
-                            crate::EventKind::Mount,
-                            json!({"id":id,"resuming":loading.is_some()}),
-                        );
-                        if ctx.options.capture.handoffs {
+                        if !ctx.options.observers.is_empty() {
+                            ctx.emit(
+                                crate::EventKind::Mount,
+                                json!({"id":id,"resuming":loading.is_some()}),
+                            );
+                        }
+                        if ctx.options.capture.handoffs && !ctx.options.observers.is_empty() {
                             ctx.emit(crate::EventKind::Handoff,json!({"direction":"in","child":ctx.id,"mapping":mapping.describe(),"reads":parent.reads,"keys":inputs.keys().collect::<Vec<_>>()}))
                         }
                         if let Some(log) = &child_context.log {
@@ -1157,7 +1165,7 @@ impl Flow {
                             return Err(error);
                         }
                         let pending = parent.finish();
-                        if ctx.options.capture.handoffs {
+                        if ctx.options.capture.handoffs && !ctx.options.observers.is_empty() {
                             ctx.emit(crate::EventKind::Handoff,json!({"direction":"out","child":ctx.id,"mapping":mapping.describe(),"writes":pending.bundle.as_ref().map(|b|b.trace.iter().map(|t|&t.path).collect::<Vec<_>>())}))
                         }
                         if mapping.require_commit

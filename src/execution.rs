@@ -113,7 +113,7 @@ impl Checkpoint {
             {
                 return Err(Error("invalid checkpoint occurrence".into()));
             }
-            f.run.record.replay()?;
+            f.run.record.validate_replay()?;
         }
         Ok(())
     }

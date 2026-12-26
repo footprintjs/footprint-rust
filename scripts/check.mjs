@@ -26,7 +26,9 @@ for (const extra of [[], ['--release']]) {
   assert.ok(counts.length);
   assert.ok(counts.every(([, , ...rest]) => rest.every((x) => Number(x) === 0)));
   const total = counts.reduce((n, m) => n + Number(m[1]), 0);
-  assert.ok(total >= 249, 'Rust test inventory shrank');
+  assert.ok(total >= 260, 'Rust test inventory shrank');
+  assert.match(result, /wrong_reviewer_leaves_the_original_question_open \.\.\. ok/);
+  assert.match(result, /first_refusal_drains_active_workers_and_skips_the_queue \.\.\. ok/);
   assert.match(result, /another_answer_does_not_allocate_an_index_entry_per_finished_sibling \.\.\. ok/);
   assert.match(result, /completed_siblings_accept_reordered_paths_and_keep_exact_saved_bytes \.\.\. ok/);
   assert.match(result, /public_builders_compose_and_replay_after_lazy_item_failure \.\.\. ok/);
@@ -99,6 +101,7 @@ assert.match(upstream, /# skipped 0\b/);
 for (const [name, pattern] of [
   ['v16', /PASS M 24 release controls/],
   ['b05/check', /PASS B05 FootPrintJS 17\.0\.0/],
+  ['refusal', /PASS 18 corrected answers after refusal/],
   ['terminal-resume', /PASS JS-06 8 terminal resumes/],
   ['verify', /9\/9 Rust/],
   ['parity', /23\/23 live/],

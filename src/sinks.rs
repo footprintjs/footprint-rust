@@ -100,6 +100,7 @@ pub(crate) fn identity() -> String {
 }
 #[derive(Clone)]
 pub(crate) struct Log {
+    pub(crate) refusal: crate::refusal::Refusal,
     pub(crate) progress: Option<crate::stop::Slot>,
     pub(crate) branch: Option<Arc<crate::stop::Branch>>,
     sink: Arc<dyn Sink>,
@@ -111,6 +112,7 @@ impl Log {
     pub fn new(sink: Arc<dyn Sink>) -> Self {
         Self {
             sink,
+            refusal: Default::default(),
             branch: None,
             progress: None,
             run_id: identity(),
@@ -123,6 +125,7 @@ impl Log {
         path.push(mount.to_owned());
         Self {
             sink: self.sink.clone(),
+            refusal: self.refusal.clone(),
             branch: self.branch.clone(),
             progress,
             run_id: self.run_id.clone(),
@@ -180,8 +183,20 @@ impl Log {
         self.publish(|| self.write(json!({"kind":"note","note":kind,"data":data})))
     }
     pub fn close(&self, outcome: &str) -> Result<()> {
-        self.publish(|| {
+        // A fail-fast worker may have mirrored tentative writes. Never flush
+        // those as a failed branch after an explicit refusal.
+        let outcome = if self.refusal.first().is_some() {
+            if self.refusal.close_failure().is_some() {
+                "failed"
+            } else {
+                "paused"
+            }
+        } else {
+            outcome
+        };
+        let result = self.publish(|| {
             if outcome == "failed"
+                && self.refusal.first().is_none()
                 && let Some(slot) = &self.progress
             {
                 let bundle = slot
@@ -202,6 +217,10 @@ impl Log {
                 self.sink.flush()?
             }
             Ok(())
-        })
+        });
+        if let Err(error) = &result {
+            self.refusal.close_failed(error);
+        }
+        result
     }
 }

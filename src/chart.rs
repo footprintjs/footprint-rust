@@ -309,7 +309,7 @@ impl<'a, I: 'a, O: 'a> Chart<'a, I, O> {
                 .collect::<Vec<_>>();
             ctx.emit(EventKind::Branches, json!(jobs));
             let mut completed =
-                crate::parallel::parallel(ctx.options.max_concurrency, jobs, |i| {
+                crate::parallel::parallel(ctx.options.max_concurrency, jobs, &ctx.refusal, |i| {
                     ctx.check()?;
                     let output = work(&value, i)?;
                     ctx.check()?;
@@ -471,7 +471,7 @@ impl<'a, I: 'a, O: 'a> Chart<'a, I, O> {
             output = Some((self.plan)(&mut s, input)?);
             Ok(())
         })
-        .map_err(|f| f.error)?;
+        .map_err(crate::execution::Halt::error)?;
         Ok(Execution {
             output: output.expect("completed plan"),
             run: outcome.complete()?,

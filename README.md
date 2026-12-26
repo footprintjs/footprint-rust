@@ -414,6 +414,49 @@ A lazy resolver is called again on resume and must produce the same graph.
 It runs on the current worker. A pending future must yield so the worker
 can observe cancellation and deadlines. Mappers remain synchronous.
 
+### Refuse an answer and keep the same question open
+
+A reply for another order should leave this order waiting. A negative decision
+for the right order can complete the review. Validate the reply before writing
+state, sending notifications or making any other external change.
+
+```rust
+use footprint_rs::{FailureKind, Flow, Options, Outcome, Result};
+use serde_json::json;
+
+fn main() -> Result<()> {
+    let flow = Flow::new().stage("review", |s| {
+        let answer = s.interrupt(json!({"id": "order-43"}))?;
+        if answer["order"] != 43 {
+            return Err(s.refuse_answer("wrong_order"));
+        }
+        s.set("approved", answer["approved"].clone())
+    });
+    let mut executor = flow.executor(Options::default());
+    let Outcome::Paused(wait) = executor.run()? else { unreachable!() };
+    let error = executor.resume(wait, json!({"order": 17, "approved": true})).unwrap_err();
+    assert_eq!(error.kind(), FailureKind::AnswerRefused);
+
+    let same_wait = executor.checkpoint().unwrap().clone();
+    let run = executor.resume(same_wait, json!({"order": 43, "approved": false}))?.complete()?;
+    assert_eq!(run.state["approved"], false);
+    Ok(())
+}
+```
+
+The first refusal during a resume wins, even if a callback discards its error.
+It skips automatic retries, recovery, the join and further questions. Workers
+already executing may finish. Best effort still handles ordinary branch errors.
+A call during an initial run returns an ordinary application error.
+Use a short reason that is safe to show callers. External effects cannot be
+undone. Earlier questions and completed siblings stay settled in the saved wait.
+
+An executor keeps the original checkpoint on refusal. A separate
+`ChildSession` keeps its wait handle. Check for the retained wait before
+retrying. A storage error closing the run is a failure. If you use
+`Flow::resume` directly, keep a copy of the checkpoint or call
+`resume_saved` again with the original trusted bytes.
+
 ### Resume a batch
 
 An item flow can use `pausable` or `interrupt`. Use `Flow::start` and

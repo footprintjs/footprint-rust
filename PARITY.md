@@ -11,8 +11,16 @@ cases checks the live executor and a fresh process after every pause. They
 cover a lazy child, parallel items with distinct answers, branch isolation and
 a deliberate error after resume under best effort. The direct H04 checks
 also exercise ordinary failure and fail-fast. The JS testing helper runs all
-four paths with both live and restored executors. Refusing an answer in
-JavaScript is separate from ordinary failure and has no native Rust API here.
+four paths with both live and restored executors.
+
+[Answer refusal](README.md#refuse-an-answer-and-keep-the-same-question-open)
+uses a scoped Rust error and a wait owned by the caller or executor. The
+[comparison](scripts/refusal.mjs) checks replies of false, null and true after
+a refusal in an ordinary step, a fork, a selector, a retrying step with
+recovery, a lazy child and an item batch. Rust starts a new process for each
+leg. JavaScript uses a fresh executor and a JSON save. [Native tests](tests/answer_refusal.rs)
+also check live waits, storage failures and concurrent refusals. These are
+library comparisons outside the shared contract.
 
 **Earlier matrix versions.** Rust `6c8bdec` (crate 0.2.0, unpublished), [shared cases](https://github.com/footprintjs/footprint-spec) `eabddfb`, FootPrintJS 16.0.0, Foottrace 4.3.1 and Node 24.21.0. The runtime uses Serde and serde_json. The allocation probe uses a development dependency. Node runs the optional reference comparisons.
 

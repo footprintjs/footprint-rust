@@ -26,7 +26,9 @@ for (const extra of [[], ['--release']]) {
   assert.ok(counts.length);
   assert.ok(counts.every(([, , ...rest]) => rest.every((x) => Number(x) === 0)));
   const total = counts.reduce((n, m) => n + Number(m[1]), 0);
-  assert.ok(total >= 249, 'Rust test inventory shrank');
+  assert.ok(total >= 260, 'Rust test inventory shrank');
+  assert.match(result, /wrong_reviewer_leaves_the_original_question_open \.\.\. ok/);
+  assert.match(result, /first_refusal_drains_active_workers_and_skips_the_queue \.\.\. ok/);
   assert.match(result, /another_answer_does_not_allocate_an_index_entry_per_finished_sibling \.\.\. ok/);
   assert.match(result, /completed_siblings_accept_reordered_paths_and_keep_exact_saved_bytes \.\.\. ok/);
   assert.match(result, /public_builders_compose_and_replay_after_lazy_item_failure \.\.\. ok/);
@@ -89,17 +91,24 @@ assert.ok(l04.incremental.written * 10 <= l04.control.written);
 assert.ok(l04.incremental.read + l04.incremental.written < l04.control.read + l04.control.written);
 console.log('PASS L04 100 exact restores, bytes written', l04.control.written, l04.incremental.written);
 const upstream = run(process.execPath, ['--test', '--test-reporter=tap', '*.test.mjs'], runner);
-assert.match(upstream, /# pass 13\b/);
+assert.ok(Number(upstream.match(/# pass (\d+)\b/)?.[1]) >= 44, 'Shared test inventory shrank');
+for (const kind of ['lazy-child','parallel-items','branch-write','branch-failure']) {
+  for (const mode of ['live','restart']) {
+    assert.match(upstream, new RegExp('^ok [0-9]+ - resume-' + kind + ' ' + mode + '$', 'm'));
+  }
+}
+assert.match(upstream, /^ok [0-9]+ - the probe can link shared and per-crate Cargo outputs on every host$/m);
 assert.match(upstream, /# skipped 0\b/);
 for (const [name, pattern] of [
   ['v16', /PASS M 24 release controls/],
-  ['b05/check', /PASS B05 FootPrintJS 16\.0\.0/],
+  ['b05/check', /PASS B05 FootPrintJS 17\.0\.0/],
+  ['refusal', /PASS 18 corrected answers after refusal/],
   ['terminal-resume', /PASS JS-06 8 terminal resumes/],
   ['verify', /9\/9 Rust/],
   ['parity', /23\/23 live/],
   ['scenarios', /11 scenarios, 1 documented/],
   ['profiles', /PASS 72 capture/],
-  ['boundaries', /PASS four JS helper exclusions/],
+  ['boundaries', /PASS 8 JS helper resumes/],
   ['compatibility', /PASS H04 20 direct probes/],
   ['strategy', /PASS P 12 range resumes, 4 approvals or rejections, 4 failed workers, 8 changed plans/],
   ['composition', /PASS O 4 fresh Rust resumes, 2 automatic approvals, 3 replay layers, JS outcomes/],
@@ -114,6 +123,6 @@ for (const [name, pattern] of [
     assert.match(result, /PASS H03 12 terminal/);
   }
   if (name === 'generated') assert.match(result, /PASS 12 terminal fork output mappers/);
-  assert.equal((result.match(/^UNAVAILABLE /gm) ?? []).length, name === 'boundaries' ? 4 : 0);
+  assert.equal((result.match(/^UNAVAILABLE /gm) ?? []).length, 0);
 }
 console.log('PASS pinned local verification. Known JS defects are reported separately.');

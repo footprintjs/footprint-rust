@@ -17,9 +17,9 @@ const report = {
 function command(bin, args) {
   return execFileSync(bin, args, { encoding: 'utf8', cwd: root, env }).trim();
 }
-async function suite(name) {
+async function suite(name, args = ['scripts/' + name + '.mjs']) {
   const log = createWriteStream(join(dir, name + '.log'));
-  const child = spawn(process.execPath, ['scripts/' + name + '.mjs'], {
+  const child = spawn(process.execPath, args, {
     cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'],
   });
   const summaries = [];
@@ -30,7 +30,7 @@ async function suite(name) {
     const lines = (partial + data.toString()).split(/\r?\n/);
     partial = lines.pop();
     summaries.push(...lines.filter(line =>
-      /^(PASS (\d+ (Rust checks|rounds|capture|masked|terminal fork)|generated seeds|checkpoint recovery|B05 |S |R |Q |P |O |N typed batch |M 24 |H0[234] |I02 |K04 |L03 |L04 |JS-06 |reference |pinned)|\d+\/\d+ |UNAVAILABLE |KNOWN |# (pass|skipped) |\d+ scenarios)/.test(line)
+      /^(PASS (\d+ (Rust checks|rounds|corrected answers|capture|masked|terminal fork)|generated seeds|checkpoint recovery|B05 |S |R |Q |P |O |N typed batch |M 24 |H0[234] |I02 |K04 |L03 |L04 |JS-06 |reference |pinned)|\d+\/\d+ |UNAVAILABLE |KNOWN |# (pass|skipped) |\d+ scenarios)/.test(line)
     ));
   });
   child.stderr.on('data', data => { log.write(data); process.stderr.write(data); });
@@ -54,6 +54,8 @@ try {
   if (env.CARGO_BUILD_TARGET && env.CARGO_BUILD_TARGET !== report.host)
     throw Error('Cross-compilation cannot count as native execution');
   for (const name of ['check', 'stress']) await suite(name);
+  const spec = resolve(env.FOOTPRINT_SPEC ?? join(root, '../footprint-spec'));
+  await suite('contract', [join(spec,'runners/typescript/run.mjs'),root,join(dir,'contract')]);
   report.status = 'passed';
 } catch (error) {
   report.error = error.message;

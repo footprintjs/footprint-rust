@@ -156,6 +156,7 @@ impl Scope<'_> {
         let previous = std::mem::replace(&mut self.in_mapper, true);
         let result = f(self);
         self.in_mapper = previous;
+        self.ctx.refusal.check()?;
         result.map_err(|e| e.at_callback(&self.ctx))
     }
 

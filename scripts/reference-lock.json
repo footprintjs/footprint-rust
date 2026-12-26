@@ -1,14 +1,18 @@
 {
-  "js": "16.0.0",
-  "foottrace": "4.3.1",
-  "referenceFiles": "cefaf2c6b440c8d6ac128355c19621203ed33c84b43a7ed5bc92f54458f66260",
+  "js": "17.0.0",
+  "foottrace": "4.6.3",
+  "contract": {
+    "version": "1.0.0-rc.2",
+    "sha256": "40a29953d4d60d72bccb5889420cd71e37d2f9f26482186d4aa750394f1bff32"
+  },
+  "referenceFiles": "d65975ec1901785587112a20527f9437083d0b3323615154eec55b7114494bc8",
   "declarations": {
-    "files": 454,
-    "sha256": "fe89f8ada1a26d945c752799ca92af12b0c336a3cb76096f80a0a4b626dd0b04"
+    "files": 465,
+    "sha256": "5ec4b632007eff781d8c06bbe941a5453afb188f09d3ce2086329c3248420520"
   },
   "readerDeclarations": {
-    "files": 258,
-    "sha256": "98b6627685718ec37e00201ac5792fe8539fecda67f5d3db14535eba764c9ac6"
+    "files": 260,
+    "sha256": "10c2a539ec597e8687f0d4d2ce3f4528eda78536a1e6460f3a1216a016710ad3"
   },
   "modules": {
     ".": [
@@ -70,6 +74,7 @@
       "parseTraceparent",
       "readKeysOf",
       "ref",
+      "refuseAnswer",
       "retryRules",
       "select",
       "statedWaitFirst",
@@ -238,7 +243,6 @@
       "stageCompilerChart"
     ],
     "./testing": [
-      "PAUSE_LIMITATIONS",
       "ScenarioUnavailableError",
       "admitDetachedCheckpoint",
       "compareDelivery",
@@ -283,11 +287,5 @@
     "commitValues": "full",
     "writeProvenance": "off",
     "mirror": false
-  },
-  "limitations": {
-    "lazy-subflow-pause": "native-lazy-subflow-resume-unavailable",
-    "parallel-for-each-pause": "native-parallel-for-each-resume-unavailable",
-    "parallel-stage-namespace": "native-parallel-stage-namespace-differs",
-    "resumed-fanout-failure-containment": "native-resumed-fanout-containment-differs"
   }
 }

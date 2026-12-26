@@ -2,7 +2,27 @@
 
 [Crate guide](README.md) · [63-task evidence](../footprint-rust-parity/coverage.md) · [FootPrintJS findings](../footprint-rust-parity/footprintjs-findings.md) · [Fail-fast behavior](FORK-STOP.md)
 
-**Tested versions.** Rust `6c8bdec` (crate 0.2.0, unpublished), [shared cases](https://github.com/footprintjs/footprint-spec) `eabddfb`, FootPrintJS 16.0.0, Foottrace 4.3.1 and Node 24.21.0. The runtime uses Serde and serde_json. The allocation probe uses a development dependency. Node runs the optional reference comparisons.
+## Current comparison
+
+The [reference lock](scripts/reference-lock.json) checks FootPrintJS 17.0.0,
+Foottrace 4.6.3 and the 1.0.0-rc.2 shared contract. See the
+[reproduction steps](README.md#build-and-verify). Each of four optional
+cases checks the live executor and a fresh process after every pause. They
+cover a lazy child, parallel items with distinct answers, branch isolation and
+a deliberate error after resume under best effort. The direct H04 checks
+also exercise ordinary failure and fail-fast. The JS testing helper runs all
+four paths with both live and restored executors.
+
+[Answer refusal](README.md#refuse-an-answer-and-keep-the-same-question-open)
+uses a scoped Rust error and a wait owned by the caller or executor. The
+[comparison](scripts/refusal.mjs) checks replies of false, null and true after
+a refusal in an ordinary step, a fork, a selector, a retrying step with
+recovery, a lazy child and an item batch. Rust starts a new process for each
+leg. JavaScript uses a fresh executor and a JSON save. [Native tests](tests/answer_refusal.rs)
+also check live waits, storage failures and concurrent refusals. These are
+library comparisons outside the shared contract.
+
+**Earlier matrix versions.** Rust `6c8bdec` (crate 0.2.0, unpublished), [shared cases](https://github.com/footprintjs/footprint-spec) `eabddfb`, FootPrintJS 16.0.0, Foottrace 4.3.1 and Node 24.21.0. The runtime uses Serde and serde_json. The allocation probe uses a development dependency. Node runs the optional reference comparisons.
 
 ## G05 native matrix
 
@@ -224,10 +244,10 @@ The [native regressions](tests/compatibility.rs) exercise the public Rust API. T
 
 | Task | Result |
 | --- | --- |
-| H01 · Reference versions | One [lock](scripts/reference-lock.json) covers FootPrintJS 16.0.0 and Foottrace 4.3.1, including B05. All nine shared records are unchanged. |
+| H01 · Reference versions | The original comparison used FootPrintJS 16.0.0 and Foottrace 4.3.1, including B05. All nine shared records are unchanged. |
 | H02 · Decisions and reads | Eight decision cases and twelve absent-read cases agree. Dispatch to a fallback no longer credits the rule that returned an unknown ID. A rule explicitly targeting an existing default branch keeps its label. `Witness::absent_reads` distinguishes missing keys from JSON null and omits masked observations. |
 | H03 · Terminal mappers | Twelve paired cases cover forks, selectors including empty selection, branch errors and joins in full and delta mode. A terminal split passes a table keyed by qualified branch ID. A join passes state. The child retains its own state in both cases. |
-| H04 · Resume | Twenty direct runs with controls reproduce the four known limitations below, using both the original executor and a fresh executor with a JSON checkpoint. Tests assert each engine’s actual outcome. |
+| H04 · Resume | Twenty direct runs now check matching behavior on the four paths that differed in v16. The table below preserves the earlier results. |
 | H05 · Native matrix | Each of the six [platform jobs](#g05-native-matrix) ran the same checks on its native compiler and host. |
 
 | H04 case | FootPrintJS 16.0.0 | Native Rust | Control |
@@ -242,6 +262,8 @@ The [native regressions](tests/compatibility.rs) exercise the public Rust API. T
 **Historical findings on 15.4.1, resolved in 16.0.0.** Local probes reproduced [JS-05](../footprint-rust-parity/JS-05.mjs) and [JS-07](../footprint-rust-parity/JS-07.mjs). An async mapper loses its value, and a thrown mapper error is logged while the run succeeds. Six cases lacked a finished child in the live snapshot. All 18 expected saved states replayed correctly. The [full results](../footprint-rust-parity/footprintjs-findings.md) separate missing children from how to display paused parents.
 
 ## What ran
+
+The following results refer to the earlier 16.0.0 matrix.
 
 | Evidence | Observed result |
 | --- | --- |
@@ -306,7 +328,7 @@ Leave the reference lock and fixtures pinned for comparisons. For a newer npm re
 - **Checkpoints.** Private version 3 stores suspended item batches. Other checkpoints use version 2. A v1 checkpoint with earlier positional answers is refused. Re-supply runtime resources and use the same inputs, policies, limits and implementation revision. Increase `Options::revision` when callbacks change. A host must claim a saved wait atomically across processes. There is no JS checkpoint interchange.
 - **Mapping.** [PR 315](https://github.com/footprintjs/footPrint/pull/315) clarified the depth rule. A top-level list follows `ArrayMerge`, a direct field list always appends and a deeper list replaces. A nested object receives a shallow merge. Normal state merge is separate. Keep JS output mappers synchronous. The [JS-05 control](../footprint-rust-parity/m16/JS-05.log) verifies that the mount fails explicitly for an asynchronous return.
 - **Forks.** [Fail-fast execution](FORK-STOP.md) preserves the first failure and pre-stop writes, prevents late publication and suppresses the join. An owned callback can continue in isolation. A borrowed typed fork stays scoped. Best effort runs every admitted branch. Sibling commits can arrive in either order.
-- **Pause support.** The JS helper names four unavailable cases. The [H04 controls](#h01h05-release-comparison) reproduce all four on 15.4.1 and 16.0.0. Rust can restore lazy children and several waiting siblings without rerunning finished ones. A lazy resolver runs again and must preserve shape. Its saved mapper seed is reused. Item batches resume the lowest waiting index and skip finished siblings. A synchronous `Scope::mount` inside a branch cannot suspend a nested child. Use `Flow::subflow_with` for a resumable mount.
+- **Pause support.** The 16.0.0 JS helper named four unavailable cases. Version 17 supports all four. The [H04 controls](#h01h05-release-comparison) reproduce all four on 15.4.1 and 16.0.0. Rust can restore lazy children and several waiting siblings without rerunning finished ones. A lazy resolver runs again and must preserve shape. Its saved mapper seed is reused. Item batches resume the lowest waiting index and skip finished siblings. A synchronous `Scope::mount` inside a branch cannot suspend a nested child. Use `Flow::subflow_with` for a resumable mount.
 - **Privacy.** Mask paths, aliases and derived values before exporting a recorded view. A raw callback, checkpoint or live state can contain private data. Arbitrary aliases or free text require explicit handling. For exported values use JSON-safe numbers and stable references to application-owned objects.
 
 ## Earlier local measurements

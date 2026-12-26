@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 #[serde(rename_all = "kebab-case")]
 pub enum FailureKind {
     Application,
+    /// The current answer was refused. Retry the original wait with a corrected answer.
+    AnswerRefused,
     Cancelled,
     /// A sibling failed in this fan-out. The run-wide token was not cancelled.
     BranchStopped,

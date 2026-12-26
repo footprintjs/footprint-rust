@@ -1,9 +1,10 @@
 // The reference runner supplies all packages. Native code gets only case inputs.
 import assert from 'node:assert/strict';
 import { binary, checkPin, js, json, reference, trace } from './reference.mjs';
+import { make, verifyResume } from './resume-flows.mjs';
 checkPin();
 const native = binary('compatibility');
-const { flowChart, FlowChartExecutor, decide, interrupt } = js;
+const { flowChart, FlowChartExecutor, decide } = js;
 const { controlDepRecorder } = reference('footprintjs/trace');
 const modes = ['full', 'delta'];
 async function quiet(fn) {
@@ -114,27 +115,6 @@ for (const mode of modes) {
 }
 console.log('PASS H03 12 terminal fork, selector, failure and join mapper controls');
 
-function make(kind, failFast) {
-  const child = () => flowChart('ask', s => { s.answer = interrupt(s,'q'); }, 'ask').build();
-  const map = { outputMapper: s => ({ answer:s.answer }) };
-  let f = flowChart('seed', s => { s.n = 0; }, 'seed');
-  if (kind === 'lazy') f = f.addLazySubFlowChartNext('sub', child, 'sub', map);
-  else if (kind === 'eager') f = f.addSubFlowChartNext('sub', child(), 'sub', map);
-  else if (kind === 'items') f = f.addParallelForEach('each', 'each', {
-    items: () => [1,2], maxBranches:2, into:'out', branch:child,
-  });
-  else {
-    if (kind === 'before') f.addFunction('review', s => { s.answer = interrupt(s,'q'); }, 'review');
-    f.addListOfFunction([
-      { id:'a', name:'a', fn: s => {
-        if (['branch','throw'].includes(kind)) { s.before = 1; s.answer = interrupt(s,'q'); }
-        if (kind !== 'branch') throw Error('boom');
-      } },
-      { id:'b', name:'b', fn:s => { s.done = true; } },
-    ], { failFast });
-  }
-  return new FlowChartExecutor(f.addFunction('join', s => { s.joined = true; }, 'join').build());
-}
 async function resume(kind, fast, cross) {
   let e = make(kind,fast), pauses = 0, error = null;
   try {
@@ -153,43 +133,10 @@ for (const cross of [false,true]) {
     for (const fast of ['throw','direct','before'].includes(kind) ? [true,false] : [false]) {
       const jsRun = await quiet(() => resume(kind, fast, cross));
       const rs = native({ kind:'resume',case:kind,fast,cross });
-      assert.equal(jsRun.pauses, kind === 'direct' ? 0 : 1);
-      assert.equal(rs.pauses, kind === 'items' ? 2 : kind === 'direct' ? 0 : 1);
-      if (kind === 'lazy' || kind === 'items') {
-        assert.match(jsRun.error, kind === 'items' ? /each~0\/ask.*not found/ : /sub\/ask.*not found/);
-        if (kind === 'items') {
-          assert.equal(rs.error, null);
-          assert.equal(rs.state.joined, true);
-          assert.deepEqual(rs.state.out, [
-            { item:1, index:0, answer:'yes' }, { item:2, index:1, answer:'yes' },
-          ]);
-        } else {
-          assert.equal(rs.error,null);
-          assert.deepEqual(rs.state,{ n:0, answer:'yes', joined:true });
-        }
-        continue;
-      }
-      if (kind === 'eager') {
-        assert.deepEqual(jsRun,rs);
-        assert.deepEqual(rs.state,{ n:0, answer:'yes', joined:true });
-        continue;
-      }
-      const jsFails = fast || kind === 'throw';
-      assert.equal(jsRun.error,jsFails ? 'boom' : null);
-      assert.equal(rs.error,fast ? 'boom' : null);
-      assert.equal(jsRun.state.joined === true,!jsFails);
-      assert.equal(rs.state.joined === true,!fast);
-      if (kind === 'branch' || kind === 'throw') {
-        assert.equal(jsRun.state.answer,'yes');
-        assert.equal(jsRun.state.runs.a.answer,undefined);
-        assert.equal(rs.state.answer,undefined);
-        assert.deepEqual(rs.state.runs.a,{before:1,answer:'yes'});
-      }
-      if (!fast) {
-        assert.equal(rs.state.runs.b.done,true);
-        assert.equal(jsRun.state.runs.b.done,true);
-      }
+      verifyResume(kind,fast,jsRun);
+      verifyResume(kind,fast,rs);
+      if (!fast) assert.deepEqual(jsRun,rs);
     }
   }
 }
-console.log('PASS H04 20 direct probes with controls, including live and JSON resume. Four known limitations remain.');
+console.log('PASS H04 20 direct probes with controls, including live and JSON resume');

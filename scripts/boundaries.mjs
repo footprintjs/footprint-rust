@@ -1,3 +1,4 @@
+import { make, verifyResume } from './resume-flows.mjs';
 import { binary, checkPin, runner, reference, trace, js, json, spec } from './reference.mjs';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
@@ -258,21 +259,16 @@ corrupt.record.commitLog[0].overwrite.answer = 88;
 assert.throws(() => verify(corrupt, fixture), /recorded writes/);
 console.log('PASS verifier rejects early join and damaged write');
 const testing = reference('footprintjs/testing');
-for (const [limitation, reason] of Object.entries(testing.PAUSE_LIMITATIONS)) {
-  await assert.rejects(
-    async () =>
-      testing.runScenario({
-        mode: 'cross',
-        limitation,
-        maxPauses: 2,
-        answer: () => true,
-        acceptPause: () => true,
-        fresh: () => assert.fail('unavailable arm'),
-      }),
-    { reason, code: 'scenario-unavailable' }
-  );
-  console.log('UNAVAILABLE', limitation, reason);
+for (const mode of ['same','cross']) {
+  for (const kind of ['lazy','items','branch','throw']) {
+    const result = await testing.runScenario({
+      mode,
+      fresh: () => ({ executor:make(kind,false) }),
+      maxPauses: 2,
+      acceptPause: cp => cp.pauseData === 'q',
+      answer: () => 'yes',
+    });
+    verifyResume(kind,false,{ pauses:result.pauses, state:json(result.state), error:null });
+  }
 }
-// The direct live and restored-arm checks run in compatibility.mjs.
-assert.equal(Object.keys(testing.PAUSE_LIMITATIONS).length, 4);
-console.log('PASS four JS helper exclusions');
+console.log('PASS 8 JS helper resumes including live and restored executors');

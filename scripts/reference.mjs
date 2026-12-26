@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join, resolve } from 'node:path';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -29,7 +29,9 @@ function declarations(dir) {
   assert.ok(files.length > 0);
   return { files: files.length, sha256: digest(dir, files) };
 }
+const { load } = await import(pathToFileURL(join(runner, 'bundle.mjs')));
 function inventory() {
+  const contract = load(spec);
   const pkg = reference('footprintjs/package.json');
   const base = join(runner, 'node_modules/footprintjs');
   const modules = {};
@@ -53,6 +55,7 @@ function inventory() {
   return {
     js: pkg.version,
     foottrace: reference('foottrace/package.json').version,
+    contract: { version: contract.manifest.version, sha256: contract.digest },
     referenceFiles: digest(spec, [
       ...cases,
       'schema.json',
@@ -66,7 +69,6 @@ function inventory() {
     modules,
     scopeMethods: [...reference('footprintjs/advanced').SCOPE_METHOD_NAMES].sort(),
     defaults: reference('footprintjs/advanced').DEFAULT_RUN_POLICY,
-    limitations: reference('footprintjs/testing').PAUSE_LIMITATIONS,
   };
 }
 export function checkPin() {
@@ -86,7 +88,8 @@ export function checkPin() {
     Object.keys(actual.modules).length,
     'entry points',
     Object.values(actual.modules).flat().length,
-    'exports'
+    'exports',
+    'contract', actual.contract.version
   );
 }
 export function binary(example) {

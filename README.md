@@ -539,7 +539,11 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo bench --locked --bench recording
 ```
 
-The live comparisons also need Node.js 22 or later and npm.
+The live comparisons also need Node.js 22 or later and npm. Use
+`footprint-spec` at `6e034fb0fc4467df4e3f7b5f7439452c51412c37`
+(candidate 1.0.0-rc.2). Its lockfile installs FootPrintJS 17.0.0 and
+Foottrace 4.6.3. The reference check verifies the package versions, exports,
+data files and manifest digest before comparing results.
 
 ```sh
 npm --prefix "${FOOTPRINT_SPEC:-../footprint-spec}/runners/typescript" ci --ignore-scripts
@@ -547,6 +551,13 @@ npm --prefix "${FOOTPRINT_SPEC:-../footprint-spec}/runners/typescript" test
 cargo fetch --locked
 node scripts/check.mjs
 node scripts/stress.mjs
+```
+
+To check both engines and both readers against the same cases, run this from a
+clean Rust revision with the same spec checkout and an external output path.
+
+```sh
+node "${FOOTPRINT_SPEC:-../footprint-spec}/runners/typescript/run.mjs" "$PWD" /path/to/results
 ```
 
 See [coverage and limits](PARITY.md) for the tested behaviors and benchmark.

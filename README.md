@@ -583,7 +583,7 @@ cargo bench --locked --bench recording
 ```
 
 The live comparisons also need Node.js 22 or later and npm. Use
-`footprint-spec` at `6e034fb0fc4467df4e3f7b5f7439452c51412c37`
+`footprint-spec` at `b4e9fe3bf6674edc7c9ce2b0ec28f8df5c10e6d0`
 (candidate 1.0.0-rc.2). Its lockfile installs FootPrintJS 17.0.0 and
 Foottrace 4.6.3. The reference check verifies the package versions, exports,
 data files and manifest digest before comparing results.

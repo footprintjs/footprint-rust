@@ -62,6 +62,7 @@ function inventory() {
       'behavior.json',
       'runners/typescript/package-lock.json',
       'runners/typescript/execute.mjs',
+      'runners/typescript/native.mjs',
       'runners/typescript/verify.mjs',
     ]),
     declarations: declarations(join(base, 'dist/types')),

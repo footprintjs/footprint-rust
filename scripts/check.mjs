@@ -91,12 +91,13 @@ assert.ok(l04.incremental.written * 10 <= l04.control.written);
 assert.ok(l04.incremental.read + l04.incremental.written < l04.control.read + l04.control.written);
 console.log('PASS L04 100 exact restores, bytes written', l04.control.written, l04.incremental.written);
 const upstream = run(process.execPath, ['--test', '--test-reporter=tap', '*.test.mjs'], runner);
-assert.ok(Number(upstream.match(/# pass (\d+)\b/)?.[1]) >= 43, 'Shared test inventory shrank');
+assert.ok(Number(upstream.match(/# pass (\d+)\b/)?.[1]) >= 44, 'Shared test inventory shrank');
 for (const kind of ['lazy-child','parallel-items','branch-write','branch-failure']) {
   for (const mode of ['live','restart']) {
     assert.match(upstream, new RegExp('^ok [0-9]+ - resume-' + kind + ' ' + mode + '$', 'm'));
   }
 }
+assert.match(upstream, /^ok [0-9]+ - the probe can link shared and per-crate Cargo outputs on every host$/m);
 assert.match(upstream, /# skipped 0\b/);
 for (const [name, pattern] of [
   ['v16', /PASS M 24 release controls/],

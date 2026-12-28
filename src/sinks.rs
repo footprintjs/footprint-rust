@@ -194,33 +194,35 @@ impl Log {
         } else {
             outcome
         };
-        let result = self.publish(|| {
-            if outcome == "failed"
-                && self.refusal.first().is_none()
-                && let Some(slot) = &self.progress
-            {
-                let bundle = slot
-                    .lock()
-                    .unwrap()
-                    .pending
-                    .as_ref()
-                    .and_then(|p| p.bundle.clone());
-                if let Some(b) = bundle {
-                    self.append(&b)?;
-                }
+        // A stopped worker can be denied publication after the coordinator
+        // sealed its log. Only an admitted close can report a storage failure.
+        self.publish(|| {
+            self.write_close(outcome)
+                .inspect_err(|error| self.refusal.close_failed(error))
+        })
+    }
+    fn write_close(&self, outcome: &str) -> Result<()> {
+        if outcome == "failed"
+            && self.refusal.first().is_none()
+            && let Some(slot) = &self.progress
+        {
+            let bundle = slot
+                .lock()
+                .unwrap()
+                .pending
+                .as_ref()
+                .and_then(|p| p.bundle.clone());
+            if let Some(b) = bundle {
+                self.append(&b)?;
             }
-            self.write(
+        }
+        self.write(
             json!({"kind":"closed","commits":self.count.load(Ordering::Relaxed),"outcome":outcome}),
         )?;
-            self.register(false);
-            if self.path.is_empty() {
-                self.sink.flush()?
-            }
-            Ok(())
-        });
-        if let Err(error) = &result {
-            self.refusal.close_failed(error);
+        self.register(false);
+        if self.path.is_empty() {
+            self.sink.flush()?
         }
-        result
+        Ok(())
     }
 }

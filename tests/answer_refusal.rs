@@ -387,21 +387,22 @@ fn storage_failure_is_never_reported_as_an_invitation_to_retry() -> Result<()> {
     Ok(())
 }
 
+struct BrokenChild;
+impl Sink for BrokenChild {
+    fn write(&self, entry: &Value) -> Result<()> {
+        if entry["kind"] == "closed"
+            && entry["address"]["drillPath"]
+                .as_array()
+                .is_some_and(|path| !path.is_empty())
+        {
+            return Err(Error::new(FailureKind::Storage, "child close"));
+        }
+        Ok(())
+    }
+}
+
 #[test]
 fn a_failed_child_log_close_surfaces_even_under_recovery() -> Result<()> {
-    struct BrokenChild;
-    impl Sink for BrokenChild {
-        fn write(&self, entry: &Value) -> Result<()> {
-            if entry["kind"] == "closed"
-                && entry["address"]["drillPath"]
-                    .as_array()
-                    .is_some_and(|path| !path.is_empty())
-            {
-                return Err(Error::new(FailureKind::Storage, "child close"));
-            }
-            Ok(())
-        }
-    }
     let f = Flow::new()
         .subflow("mount", Flow::new().stage("review", review), &[], &[])
         .catch_error("problem");
@@ -410,5 +411,121 @@ fn a_failed_child_log_close_surfaces_even_under_recovery() -> Result<()> {
     let err = e.resume(cp, json!("wrong")).unwrap_err();
     assert_eq!(err.kind(), FailureKind::Storage);
     assert!(e.failure.is_some());
+    assert!(e.checkpoint().is_none());
+    Ok(())
+}
+
+#[test]
+fn a_failed_child_close_wins_over_a_later_refusal_in_best_effort() -> Result<()> {
+    let joins = Arc::new(AtomicUsize::new(0));
+    let counter = joins.clone();
+    let child = Flow::new().stage("done", |_| Ok(()));
+    let f = Flow::new()
+        .stage("ask", |s| {
+            let answer = s.interrupt("review")?;
+            s.set("answer", answer)
+        })
+        .fork_with(
+            vec![
+                Stage::new("mount", move |s| {
+                    s.mount("child", &child, &Mapping::default())?;
+                    Err(Error("ordinary branch error".into()))
+                }),
+                Stage::new("review", |s| {
+                    if s.read("answer")? == "wrong" {
+                        return Err(s.refuse_answer("wrong_reviewer"));
+                    }
+                    Ok(())
+                }),
+            ],
+            FailurePolicy::BestEffort,
+        )
+        .stage("join", move |_| {
+            counter.fetch_add(1, SeqCst);
+            Ok(())
+        });
+    // One worker guarantees the child closes before the reviewer starts.
+    let options = Options {
+        max_concurrency: 1,
+        ..Default::default()
+    };
+    let cp = waiting(f.start(options.clone())?);
+
+    // Without a refusal, best effort continues through the branch failure.
+    let mut accepted = f.executor(options.clone().sink(BrokenChild));
+    accepted.resume(cp.clone(), json!("right"))?.complete()?;
+    assert_eq!(accepted.journal.of_kind(EventKind::BranchError).len(), 1);
+    assert_eq!(joins.swap(0, SeqCst), 1);
+
+    // An ordinary branch error does not prevent retrying a refused answer.
+    let mut ordinary = f.executor(options.clone().sink(MemorySink::default()));
+    let err = ordinary.resume(cp.clone(), json!("wrong")).unwrap_err();
+    assert_eq!(err.kind(), FailureKind::AnswerRefused);
+    assert_eq!(ordinary.checkpoint().unwrap().save()?, cp.save()?);
+    assert_eq!(joins.load(SeqCst), 0);
+
+    let mut rejected = f.executor(options.sink(BrokenChild));
+    let err = rejected.resume(cp.clone(), json!("wrong")).unwrap_err();
+    assert_eq!(joins.load(SeqCst), 0);
+    assert_eq!(err.kind(), FailureKind::Storage);
+    assert_eq!(err.0, "child close");
+    assert!(rejected.failure.is_some());
+    assert!(rejected.checkpoint().is_none());
+    let retry = rejected.resume(cp, json!("right")).unwrap_err();
+    assert!(retry.0.contains("stale"));
+    Ok(())
+}
+
+#[test]
+fn a_stopped_worker_cannot_invalidate_a_successfully_closed_log() -> Result<()> {
+    use std::sync::{Mutex, mpsc::sync_channel};
+    use std::time::Duration;
+    let timeout = Duration::from_secs(5);
+    let (ready, started) = sync_channel(1);
+    let (go, release) = sync_channel(1);
+    let (done, finished) = sync_channel(1);
+    let started = Mutex::new(started);
+    let release = Mutex::new(release);
+    let finished = Mutex::new(finished);
+    let child = Flow::new().stage("wait", move |_| {
+        ready.send(()).unwrap();
+        release.lock().unwrap().recv_timeout(timeout).unwrap();
+        Ok(())
+    });
+    let group = Flow::new().fork_with(
+        vec![
+            Stage::new("worker", move |s| {
+                let err = s.mount("child", &child, &Mapping::default()).unwrap_err();
+                done.send(err.kind()).unwrap();
+                Err(err)
+            }),
+            Stage::new("stop", move |_| {
+                started.lock().unwrap().recv_timeout(timeout).unwrap();
+                Err(Error("stop group".into()))
+            }),
+        ],
+        FailurePolicy::FailFast,
+    );
+    let f = Flow::new().stage("ask", move |s| {
+        let _ = s.interrupt("review")?;
+        let err = s.mount("group", &group, &Mapping::default()).unwrap_err();
+        assert_eq!(err.0, "stop group");
+        // The coordinator has sealed the logs. The worker cannot close them again.
+        go.send(()).unwrap();
+        let kind = finished.lock().unwrap().recv_timeout(timeout).unwrap();
+        assert_eq!(kind, FailureKind::BranchStopped);
+        Err(s.refuse_answer("wrong_reviewer"))
+    });
+    let sink = MemorySink::default();
+    let options = Options {
+        max_concurrency: 2,
+        ..Default::default()
+    };
+    let cp = waiting(f.start(options.clone())?);
+    let mut e = f.executor(options.sink(sink.clone()));
+    let err = e.resume(cp.clone(), json!("wrong")).unwrap_err();
+    assert!(StoredRecord::from_entries(&sink.entries()).complete());
+    assert_eq!(err.kind(), FailureKind::AnswerRefused);
+    assert_eq!(e.checkpoint().unwrap().save()?, cp.save()?);
     Ok(())
 }

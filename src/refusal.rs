@@ -4,12 +4,12 @@ use crate::{Error, FailureKind, Result, RunError, Scope};
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Default)]
-pub(crate) struct Refusal(Option<Arc<OnceLock<Refused>>>);
+pub(crate) struct Refusal(Option<Arc<Attempt>>);
 
-struct Refused {
-    error: Error,
-    // Nested log closures finish before the root decides whether it can
-    // preserve a usable wait. Never obscure a failed write with a refusal.
+#[derive(Default)]
+struct Attempt {
+    refusal: OnceLock<Error>,
+    // A child log can fail to close before a sibling refuses the answer.
     close_failure: OnceLock<Error>,
 }
 
@@ -19,17 +19,20 @@ impl Refusal {
     }
 
     pub fn first(&self) -> Option<&Error> {
-        Some(&self.0.as_ref()?.get()?.error)
+        self.0.as_ref()?.refusal.get()
     }
 
     pub fn close_failed(&self, error: &Error) {
-        if let Some(wait) = self.0.as_ref().and_then(|slot| slot.get()) {
-            let _ = wait.close_failure.set(error.clone());
+        if let Some(attempt) = &self.0 {
+            attempt.close_failure.get_or_init(|| error.clone());
         }
     }
 
     pub fn close_failure(&self) -> Option<&Error> {
-        self.0.as_ref()?.get()?.close_failure.get()
+        // Without a refusal, the usual branch and recovery policies apply.
+        let attempt = self.0.as_ref()?;
+        attempt.refusal.get()?;
+        attempt.close_failure.get()
     }
 
     pub fn check(&self) -> Result<()> {
@@ -40,15 +43,13 @@ impl Refusal {
     }
 
     fn reject(&self, reason: String) -> Error {
-        let Some(cell) = &self.0 else {
+        let Some(attempt) = &self.0 else {
             return Error(reason);
         };
-        cell.get_or_init(|| Refused {
-            error: Error::new(FailureKind::AnswerRefused, reason),
-            close_failure: OnceLock::new(),
-        })
-        .error
-        .clone()
+        attempt
+            .refusal
+            .get_or_init(|| Error::new(FailureKind::AnswerRefused, reason))
+            .clone()
     }
 }
 

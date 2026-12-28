@@ -28,6 +28,10 @@ fn sequence(n: usize) -> Flow {
 }
 
 fn parent() -> Flow {
+    parent_edit(false)
+}
+
+fn parent_edit(merge: bool) -> Flow {
     Flow::new()
         .stage("old", |s| {
             s.set("gone", 5)?;
@@ -36,8 +40,12 @@ fn parent() -> Flow {
         .subflow_with(
             "child",
             approval(Flow::new()),
-            Mapping::default().input(|s| {
-                s.set("keep", Value::Null)?;
+            Mapping::default().input(move |s| {
+                if merge {
+                    s.merge("keep", Value::Null)?;
+                } else {
+                    s.set("keep", Value::Null)?;
+                }
                 s.delete("gone")?;
                 s.set("literal", json!({"set":null,"delete":true}))?;
                 Ok(State::new())
@@ -98,7 +106,7 @@ fn single_pending_null_survives_two_child_pauses_without_a_record() -> Result<()
     Ok(())
 }
 
-// These three saves came from the unmodified bc88b1e reader and writer.
+// These saves came from the unmodified bc88b1e reader and writer.
 #[test]
 fn recorded_legacy_edits_recover_from_their_write_verbs() -> Result<()> {
     let bytes = include_bytes!("checkpoint_fixtures/recorded.json");
@@ -111,6 +119,47 @@ fn recorded_legacy_edits_recover_from_their_write_verbs() -> Result<()> {
     assert!(!r.state.contains_key("gone"));
     assert_eq!(r.record.replay()?, r.state);
     Ok(())
+}
+
+#[test]
+fn recorded_legacy_merge_of_null_is_a_present_value() -> Result<()> {
+    for (encoding, bytes) in [
+        (
+            Encoding::Delta,
+            &include_bytes!("checkpoint_fixtures/merge-delta.json")[..],
+        ),
+        (
+            Encoding::Full,
+            &include_bytes!("checkpoint_fixtures/merge-full.json")[..],
+        ),
+    ] {
+        let opts = Options {
+            encoding,
+            ..Options::default()
+        };
+        let cp = Checkpoint::load(bytes)?;
+        assert_eq!(cp.save()?, bytes);
+        let saved = parent_edit(true)
+            .resume(cp, json!(true), opts)?
+            .complete()?;
+        assert_eq!(saved.state.get("keep"), Some(&Value::Null));
+        assert!(!saved.state.contains_key("gone"));
+        assert_eq!(saved.record.replay()?, saved.state);
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_merge_without_a_matching_null_patch_stays_ambiguous() {
+    let bytes = include_bytes!("checkpoint_fixtures/merge-delta.json");
+    for patch in [json!({}), json!({"other":null}), json!({"keep":7})] {
+        let mut saved: Value = serde_json::from_slice(bytes).unwrap();
+        let updates = &mut saved["frames"][0]["placement"]["pending"]["bundle"]["updates"];
+        assert_eq!(*updates, json!({"keep":null}));
+        *updates = patch;
+        let error = Checkpoint::load(&serde_json::to_vec(&saved).unwrap()).unwrap_err();
+        assert!(error.to_string().contains("ambiguous legacy"), "{error}");
+    }
 }
 
 #[test]

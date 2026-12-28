@@ -77,6 +77,17 @@ impl TryFrom<StoredPending> for Pending {
                     match trace.map(|write| &write.verb) {
                         Some(Verb::Delete) => (),
                         Some(Verb::Set) => *value = Some(Value::Null),
+                        // A scalar merge replaces the entire value. Only an explicit
+                        // null patch proves that this old pending edit kept the key.
+                        Some(Verb::Merge)
+                            if raw
+                                .bundle
+                                .as_ref()
+                                .and_then(|b| b.updates.get(key))
+                                .is_some_and(Value::is_null) =>
+                        {
+                            *value = Some(Value::Null);
+                        }
                         _ => return Err("ambiguous legacy checkpoint edit: cannot distinguish null from deletion without a write trace".into()),
                     }
                 }

@@ -24,6 +24,7 @@ pub struct Scope<'a> {
 }
 
 #[derive(Default, Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "changes::StoredPending")]
 pub(crate) struct Pending {
     // None is a deletion. Some(Value::Null) is a present JSON null.
     changes: Changes,
@@ -626,6 +627,11 @@ pub(crate) fn merge_fields(target: &mut Value, patch: &Value) -> Result<()> {
 }
 
 impl Pending {
+    pub(crate) fn restored(mut self) -> Self {
+        self.changes.upgrade();
+        self
+    }
+
     // In fail-fast mode a sibling may stop us before the next stage. Without
     // a record, carry forward just this commit's edits, never the whole state.
     pub(crate) fn mirror_unrecorded(&self, ctx: &Context) -> Result<()> {

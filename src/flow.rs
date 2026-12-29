@@ -196,6 +196,9 @@ impl Stage {
         mut ctx: Context,
         answers: &[crate::questions::Answered],
     ) -> (Result<()>, Pending) {
+        if let Err(error) = ctx.refusal.check() {
+            return (Err(error), Pending::default());
+        }
         if let Some(slot) = &ctx.progress {
             let _ = ctx.publish(|| {
                 let mut saved = slot.lock().unwrap();
@@ -638,14 +641,32 @@ impl Flow {
     }
 
     pub fn graph(&self) -> Value {
-        self.checkpoint_shape()
+        self.shape(false)
     }
+
     pub(crate) fn checkpoint_shape(&self) -> Value {
-        // to_spec already owns a JSON tree. Move it instead of asking
-        // json! to serialize a second copy of every linked node.
+        // Leave room under the JSON reader limit for frames and metadata.
+        // Bound linear nesting before constructing a long chain of Values.
+        self.shape(self.exceeds_link_depth(64))
+    }
+
+    fn shape(&self, flat: bool) -> Value {
         let mut shape = json!({"nodes":self.nodes(),"schema":self.schema,"budget":self.budget,"spec":null,"projections":self.projections.keys().collect::<Vec<_>>()});
-        shape["spec"] = self.to_spec();
+        shape["spec"] = self.build_spec(flat);
         shape
+    }
+
+    pub(crate) fn matches_checkpoint_shape(&self, saved: &Value) -> bool {
+        let mut expected = self.checkpoint_shape();
+        // Some older linked charts were still small enough to be read.
+        // Check the full node tree before rebuilding that legacy layout.
+        if expected["spec"].is_array()
+            && saved["spec"].is_object()
+            && expected["nodes"] == saved["nodes"]
+        {
+            expected["spec"] = self.to_spec();
+        }
+        &expected == saved
     }
     pub fn validate(&self) -> Result<()> {
         self.validate_settings()?;
@@ -1067,12 +1088,12 @@ impl Flow {
                         let mut inner = Run::default();
                         let mut child_context = m.root.child(&ctx.id);
                         let inputs = if let Some(saved) = placement.take() {
-                            if saved.shape != flow.checkpoint_shape() {
+                            if !flow.matches_checkpoint_shape(&saved.shape) {
                                 return Err(Error("child implementation changed".into()));
                             }
                             parent.reads = saved.reads;
                             parent.read_attempts = saved.attempts;
-                            parent.pending = saved.pending;
+                            parent.pending = saved.pending.restored();
                             saved.seed
                         } else {
                             let mut seed =
@@ -1164,6 +1185,7 @@ impl Flow {
                             run.attach_child(&ctx, id, inner)?;
                             return Err(error);
                         }
+                        ctx.refusal.check()?;
                         let pending = parent.finish();
                         if ctx.options.capture.handoffs && !ctx.options.observers.is_empty() {
                             ctx.emit(crate::EventKind::Handoff,json!({"direction":"out","child":ctx.id,"mapping":mapping.describe(),"writes":pending.bundle.as_ref().map(|b|b.trace.iter().map(|t|&t.path).collect::<Vec<_>>())}))

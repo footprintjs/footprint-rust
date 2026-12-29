@@ -1,0 +1,53 @@
+{
+  "id": "scope-writes",
+  "purpose": "Merge a nested field, append a duplicate plus a new value, and remove a key.",
+  "chart": [
+    {
+      "id": "seed",
+      "ops": [
+        {"op": "set", "key": "config", "value": {"limit": 4, "view": {"mode": "list", "size": 2}}},
+        {"op": "set", "key": "items", "value": ["a"]},
+        {"op": "set", "key": "temporary", "value": true}
+      ]
+    },
+    {
+      "id": "change",
+      "ops": [
+        {"op": "merge", "key": "config", "value": {"view": {"size": 3}}},
+        {"op": "append", "key": "items", "value": ["a", "b"]},
+        {"op": "delete", "key": "temporary"}
+      ]
+    }
+  ],
+  "expect": {
+    "state": {"config": {"limit": 4, "view": {"mode": "list", "size": 3}}, "items": ["a", "a", "b"]},
+    "record": {
+      "initialState": {},
+      "commitLog": [
+        {
+          "runtimeStageId": "seed#0",
+          "trace": [
+            {"path": "config", "verb": "set", "readKeys": []},
+            {"path": "items", "verb": "set", "readKeys": []},
+            {"path": "temporary", "verb": "set", "readKeys": []}
+          ],
+          "overwrite": {
+            "config": {"limit": 4, "view": {"mode": "list", "size": 2}},
+            "items": ["a"],
+            "temporary": true
+          }
+        },
+        {
+          "runtimeStageId": "change#1",
+          "trace": [
+            {"path": "config", "verb": "merge", "readKeys": []},
+            {"path": "items", "verb": "append", "readKeys": ["items"]},
+            {"path": "temporary", "verb": "delete", "readKeys": ["items"]}
+          ],
+          "overwrite": {"items": ["a", "b"]},
+          "updates": {"config": {"view": {"size": 3}}}
+        }
+      ]
+    }
+  }
+}

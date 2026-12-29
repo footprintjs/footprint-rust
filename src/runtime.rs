@@ -338,6 +338,7 @@ pub struct Attempt {
 
 #[derive(Clone)]
 pub struct Context {
+    pub(crate) refusal: crate::refusal::Refusal,
     pub(crate) branch: Option<Arc<crate::stop::Branch>>,
     pub(crate) progress: Option<crate::stop::Slot>,
     pub(crate) paused_attempt: Arc<AtomicBool>,
@@ -375,6 +376,7 @@ impl Context {
             )
             .min();
         let ctx = Self {
+            refusal: Default::default(),
             branch: None,
             progress: None,
             paused_attempt: Default::default(),
@@ -484,6 +486,7 @@ impl Context {
         self.check_with(Instant::now)
     }
     fn check_with(&self, now: impl FnOnce() -> Instant) -> Result<()> {
+        self.refusal.check()?;
         if self.options.cancel.cancelled() {
             return Err(Error::new(
                 crate::FailureKind::Cancelled,
@@ -573,6 +576,7 @@ impl Context {
             }
             let answer = attempt.check().and_then(|_| body(&attempt));
             let answer = attempt.check().and(answer);
+            self.refusal.check()?;
             let mut retrying = answer.as_ref().is_err_and(|e| {
                 n < retry.attempts
                     && !matches!(

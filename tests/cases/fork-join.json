@@ -1,0 +1,53 @@
+{
+  "id": "fork-join",
+  "purpose": "Two branches write the same key in separate scopes. The join reads both results.",
+  "chart": [
+    {"id": "start", "ops": [{"op": "set", "key": "answer", "value": 0}]},
+    {
+      "fork": [
+        {"id": "left", "ops": [{"op": "set", "key": "answer", "value": 1}]},
+        {"id": "right", "ops": [{"op": "set", "key": "answer", "value": 2}]}
+      ]
+    },
+    {
+      "id": "join",
+      "ops": [
+        {"op": "copy", "key": "a", "from": "runs.left.answer"},
+        {"op": "copy", "key": "b", "from": "runs.right.answer"}
+      ]
+    }
+  ],
+  "expect": {
+    "state": {"answer": 0, "runs": {"left": {"answer": 1}, "right": {"answer": 2}}, "a": 1, "b": 2},
+    "record": {
+      "initialState": {},
+      "commitLog": [
+        {
+          "runtimeStageId": "start#0",
+          "trace": [{"path": "answer", "verb": "set", "readKeys": []}],
+          "overwrite": {"answer": 0}
+        },
+        {
+          "runtimeStageId": "left#1",
+          "trace": [{"path": "runs\u001fleft\u001fanswer", "verb": "set", "readKeys": []}],
+          "overwrite": {"runs": {"left": {"answer": 1}}}
+        },
+        {"runtimeStageId": "left#1", "trace": [], "phase": "repeat"},
+        {
+          "runtimeStageId": "right#2",
+          "trace": [{"path": "runs\u001fright\u001fanswer", "verb": "set", "readKeys": []}],
+          "overwrite": {"runs": {"right": {"answer": 2}}}
+        },
+        {"runtimeStageId": "right#2", "trace": [], "phase": "repeat"},
+        {
+          "runtimeStageId": "join#3",
+          "trace": [
+            {"path": "a", "verb": "set", "readKeys": ["runs"]},
+            {"path": "b", "verb": "set", "readKeys": ["runs"]}
+          ],
+          "overwrite": {"a": 1, "b": 2}
+        }
+      ]
+    }
+  }
+}

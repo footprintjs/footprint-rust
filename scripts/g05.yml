@@ -1,4 +1,4 @@
-# Copy to .github/workflows/g05.yml in the private G05 snapshot.
+# Copy to .github/workflows/g05.yml in the G05 test snapshot.
 name: Native Rust verification
 on:
   workflow_dispatch:

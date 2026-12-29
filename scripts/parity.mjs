@@ -1,12 +1,8 @@
 // Compare independent, hand-written Rust flows with live JS execution.
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
+import { checkPin, reference as require, root } from './reference.mjs';
 import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { join, resolve } from 'node:path';
-const root = fileURLToPath(new URL('../', import.meta.url));
-const spec = resolve(process.env.FOOTPRINT_SPEC ?? join(root, '../footprint-spec'));
-const require = createRequire(join(spec, 'runners/typescript/package.json'));
+
 const {
   flowChart,
   FlowChartExecutor,
@@ -20,7 +16,7 @@ const {
   decisionRecord,
 } = require('footprintjs');
 const { stateAt, readStoredRecord } = require('foottrace');
-assert.equal(require('footprintjs/package.json').version, '16.0.0');
+checkPin();
 const seed = () =>
   flowChart(
     'seed',

@@ -4,10 +4,10 @@ Build a flowchart from ordinary Rust functions. The compiler checks the values
 moving between stages. A run returns the final Rust value and a Foottrace record
 that can be replayed independently.
 
-This is a local, unpublished crate. The runtime uses the standard library,
-Serde and serde_json. JavaScript is used only in the optional comparison tests.
+The crate is available from Git. Registry publication is disabled.
+The runtime uses the standard library, Serde and serde_json. JavaScript is used only in the optional comparison tests.
 
-See [verification results](PARITY.md) and [the 63-task review](../footprint-rust-parity/coverage.md).
+See [verification results and limits](PARITY.md).
 The published JS build is a reference for observable behavior. The Rust API
 uses owned values, borrowed data, closures, scoped workers and typed results.
 
@@ -135,7 +135,7 @@ contains only the final score. Return an enum if a caller needs to know
 whether the fallback ran.
 
 Run the same computation with four workers on generated data. The
-[measurement notes](../footprint-rust-parity/n/README.md) describe what
+[benchmark notes](PARITY.md) describe what
 each example includes.
 
 ```sh
@@ -571,8 +571,10 @@ value. The Rust writer always emits an explicit delete.
 
 Rust 1.88 or later is required. The [native matrix](PARITY.md#g05-native-matrix)
 passed with Rust 1.88.0 and 1.100.1 on Linux x86-64, Windows x86-64 MSVC
-and macOS arm64. Keep `footprint-spec` as a sibling or set
-`FOOTPRINT_SPEC` to its absolute path. All nine shared fixtures stay there.
+and macOS arm64 on the linked earlier revision. The nine shared cases ship
+in `tests/cases` so the native tests can run from a standalone checkout.
+Set `FOOTPRINT_SPEC` to check those fixtures against the upstream cases.
+A missing file or a difference fails the test.
 
 ```sh
 cargo test --locked
@@ -582,8 +584,11 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo bench --locked --bench recording
 ```
 
-The live comparisons also need Node.js 22 or later and npm. Use
-`footprint-spec` at `b4e9fe3bf6674edc7c9ce2b0ec28f8df5c10e6d0`
+The live comparisons also need Node.js 22 or later and npm. Point
+`FOOTPRINT_SPEC` at the [shared contract](https://github.com/footprintjs/footprint-spec)
+or keep it at `../footprint-spec`. The reference uses revision
+`4f6fe84b09574459ac0663039d5722a0d3701e78` and manifest SHA-256
+`40a29953d4d60d72bccb5889420cd71e37d2f9f26482186d4aa750394f1bff32`
 (candidate 1.0.0-rc.2). Its lockfile installs FootPrintJS 17.0.0 and
 Foottrace 4.6.3. The reference check verifies the package versions, exports,
 data files and manifest digest before comparing results.
@@ -605,3 +610,7 @@ node "${FOOTPRINT_SPEC:-../footprint-spec}/runners/typescript/run.mjs" "$PWD" /p
 
 See [coverage and limits](PARITY.md) for the tested behaviors and benchmark.
 The [original nine-case trial](RESULTS.md) covers the earlier 0.1 version.
+
+## License
+
+Available under the [MIT license](LICENSE).

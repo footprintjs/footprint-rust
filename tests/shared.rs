@@ -6,11 +6,14 @@ use serde_json::Value;
 use std::{env, fs, path::PathBuf};
 
 fn check(name: &str) {
-    let spec = env::var_os("FOOTPRINT_SPEC")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../footprint-spec"));
-    let path = spec.join("cases").join(format!("{name}.json"));
-    let bytes = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let file = format!("{name}.json");
+    let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/cases");
+    let bytes = fs::read(bundled.join(&file)).expect("read bundled contract case");
+    if let Some(spec) = env::var_os("FOOTPRINT_SPEC") {
+        let path = PathBuf::from(spec).join("cases").join(&file);
+        let source = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert!(bytes == source, "bundled case differs from {}", path.display());
+    }
     let fixture: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(fixture["id"], name);
     let chart = &fixture["chart"];

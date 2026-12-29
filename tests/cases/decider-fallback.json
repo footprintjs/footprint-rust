@@ -1,0 +1,36 @@
+{
+  "id": "decider-fallback",
+  "purpose": "No rule matches. Only the fallback runs.",
+  "chart": [
+    {"id": "load", "ops": [{"op": "set", "key": "score", "value": 39}]},
+    {
+      "id": "choose",
+      "decide": [{"key": "score", "gte": 70, "then": "high"}, {"key": "score", "gte": 50, "then": "medium"}],
+      "fallback": "low",
+      "branches": [
+        {"id": "high", "ops": [{"op": "set", "key": "tier", "value": "high"}]},
+        {"id": "medium", "ops": [{"op": "set", "key": "tier", "value": "medium"}]},
+        {"id": "low", "ops": [{"op": "set", "key": "tier", "value": "low"}]}
+      ]
+    }
+  ],
+  "expect": {
+    "state": {"score": 39, "tier": "low"},
+    "record": {
+      "initialState": {},
+      "commitLog": [
+        {
+          "runtimeStageId": "load#0",
+          "trace": [{"path": "score", "verb": "set", "readKeys": []}],
+          "overwrite": {"score": 39}
+        },
+        {"runtimeStageId": "choose#1", "trace": []},
+        {
+          "runtimeStageId": "low#2",
+          "trace": [{"path": "tier", "verb": "set", "readKeys": []}],
+          "overwrite": {"tier": "low"}
+        }
+      ]
+    }
+  }
+}

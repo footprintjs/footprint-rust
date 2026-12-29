@@ -1,6 +1,8 @@
 # L04 · Saving a Rust batch that pauses many times
 
-**Approved experiment.** The [local study](../footprint-rust-parity/l04/README.md) records the results and limits. Keep the first complete checkpoint. At each later pause, save the bytes that differ from that first copy and a short list of where to reuse its bytes. To resume, read the first copy and the latest update. Even at question 100, the other 98 updates can be absent.
+Historical benchmark notes refer to local study artifacts. The crate includes the test and example source. Raw study files are outside the repository.
+
+**Approved experiment.** The local study records the results and limits. Keep the first complete checkpoint. At each later pause, save the bytes that differ from that first copy and a short list of where to reuse its bytes. To resume, read the first copy and the latest update. Even at question 100, the other 98 updates can be absent.
 
 **Scope.** Measure this approach in a Rust example and tests only. Leave the library API, ordinary saves, Foottrace records and other languages unchanged. Decide on a storage integration only after seeing the results.
 
@@ -15,7 +17,7 @@ The [existing workload](examples/scale.rs) has 10,000 items. At the first pause,
 | Time producing those bytes | 1.03 s of 8.35 s overall |
 | Time inside saved resume | 6.50 s |
 
-These are [three-run medians for the current code](../footprint-rust-parity/l-resume/paired.jsonl) using decimal MB. The benchmark reused a memory buffer. It measured neither disk traffic nor space retained. A [separate profile](../footprint-rust-parity/l-resume/updated.jsonl) put about 49% of resume time in decoding.
+These are three-run medians for the current code using decimal MB. The benchmark reused a memory buffer. It measured neither disk traffic nor space retained. A separate profile put about 49% of resume time in decoding.
 
 **The proposed win is less data sent to storage.** Rust will still produce, reconstruct, decode and verify the full checkpoint. Finding matches adds work. A program that keeps everything in memory should stay on the current path. If the priority is faster in-memory resume, pursue decoding separately.
 
@@ -53,7 +55,7 @@ The adapter runs only when explicitly selected by the test host. There is no new
 
 **First, test the size.** Use the 10,000-item, 100-answer case with delta recording. Compare full saves and updates from the very same pauses. Count the initial base, all 99 updates, indexes, metadata, replacements and any completion or claim writes for each approach. At the previous baseline, the target is about **64.3 MB total**, leaving roughly **584 KB per later save** after a 6.44 MB base, before overhead. Stop if the size target fails.
 
-**Then measure the cost.** Run full and incremental saves through the same local test store with the same retention policy. Use the [L01–L03 development cases](../footprint-rust-parity/l-resume/README.md), Rust 1.100.1, the locked dependencies and four workers. Compare with the current full-save path at `0fb8ced` in six alternating pairs of fresh processes per case. Read from the store on every resume, including the base. Do not assume a warm cache. Report total bytes read and written, retained space, save and resume times, whole-run time and peak memory separately. Include matching, reconstruction and validation. Keep the [no-pause control](../footprint-rust-parity/l-resume/balanced.json) visible because it previously slowed by 9.6%.
+**Then measure the cost.** Run full and incremental saves through the same local test store with the same retention policy. Use the L01–L03 development cases, Rust 1.100.1, the locked dependencies and four workers. Compare with the current full-save path at `0fb8ced` in six alternating pairs of fresh processes per case. Read from the store on every resume, including the base. Do not assume a warm cache. Report total bytes read and written, retained space, save and resume times, whole-run time and peak memory separately. Include matching, reconstruction and validation. Keep the no-pause control visible because it previously slowed by 9.6%.
 
 **Keep it only if all three conditions hold.**
 

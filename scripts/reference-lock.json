@@ -1,14 +1,14 @@
 {
-  "js": "17.0.0",
+  "js": "17.0.1",
   "foottrace": "4.6.3",
   "contract": {
-    "version": "1.0.0-rc.2",
-    "sha256": "40a29953d4d60d72bccb5889420cd71e37d2f9f26482186d4aa750394f1bff32"
+    "version": "1.0.0",
+    "sha256": "be30853ed43ab35f5ad6a7874949c08ecfd2e5845110bbc455a8fb5e6f3e986b"
   },
-  "referenceFiles": "d65975ec1901785587112a20527f9437083d0b3323615154eec55b7114494bc8",
+  "referenceFiles": "dc67112814048640c63648dfedfe50f1004402414310a6357c191eea9f0c005c",
   "declarations": {
-    "files": 465,
-    "sha256": "5ec4b632007eff781d8c06bbe941a5453afb188f09d3ce2086329c3248420520"
+    "files": 466,
+    "sha256": "c5ea3e8eb43872f8f80186d4c104a196abf809de29dfafd07f8c3387cd9e2b8a"
   },
   "readerDeclarations": {
     "files": 260,

@@ -4,7 +4,14 @@ Build a flowchart from ordinary Rust functions. The compiler checks the values
 moving between stages. A run returns the final Rust value and a Foottrace record
 that can be replayed independently.
 
-The crate is available from Git. Registry publication is disabled.
+Add the Git dependency to Cargo.toml to use this release.
+
+```toml
+[dependencies]
+footprint-rs = { git = "https://github.com/footprintjs/footprint-rust", tag = "v0.2.0" }
+```
+
+Registry publication is disabled.
 The runtime uses the standard library, Serde and serde_json. JavaScript is used only in the optional comparison tests.
 
 See [verification results and limits](PARITY.md).
@@ -586,10 +593,8 @@ cargo bench --locked --bench recording
 
 The live comparisons also need Node.js 22 or later and npm. Point
 `FOOTPRINT_SPEC` at the [shared contract](https://github.com/footprintjs/footprint-spec)
-or keep it at `../footprint-spec`. The reference uses revision
-`4f6fe84b09574459ac0663039d5722a0d3701e78` and manifest SHA-256
-`40a29953d4d60d72bccb5889420cd71e37d2f9f26482186d4aa750394f1bff32`
-(candidate 1.0.0-rc.2). Its lockfile installs FootPrintJS 17.0.0 and
+or keep it at `../footprint-spec`. The reference uses tag `v1.0.0` and manifest SHA-256
+`be30853ed43ab35f5ad6a7874949c08ecfd2e5845110bbc455a8fb5e6f3e986b`. Its lockfile installs FootPrintJS 17.0.1 and
 Foottrace 4.6.3. The reference check verifies the package versions, exports,
 data files and manifest digest before comparing results.
 

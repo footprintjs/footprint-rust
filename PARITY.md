@@ -6,8 +6,8 @@ Historical benchmark notes refer to local study artifacts. The crate includes th
 
 ## Current comparison
 
-The [reference lock](scripts/reference-lock.json) checks FootPrintJS 17.0.0,
-Foottrace 4.6.3 and the 1.0.0-rc.2 shared contract. See the
+The [reference lock](scripts/reference-lock.json) checks FootPrintJS 17.0.1,
+Foottrace 4.6.3 and the 1.0.0 shared contract. See the
 [reproduction steps](README.md#build-and-verify). Each of four optional
 cases checks the live executor and a fresh process after every pause. They
 cover a lazy child, parallel items with distinct answers, branch isolation and

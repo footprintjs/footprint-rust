@@ -1,0 +1,31 @@
+{
+  "id": "stage-read-own-write",
+  "purpose": "Read a staged value before commit. Preserve an explicit null.",
+  "chart": [
+    {
+      "id": "start",
+      "ops": [
+        {"op": "set", "key": "value", "value": 7},
+        {"op": "copy", "key": "copy", "from": "value"},
+        {"op": "set", "key": "extra", "value": null}
+      ]
+    }
+  ],
+  "expect": {
+    "state": {"value": 7, "copy": 7, "extra": null},
+    "record": {
+      "initialState": {},
+      "commitLog": [
+        {
+          "runtimeStageId": "start#0",
+          "trace": [
+            {"path": "value", "verb": "set", "readKeys": []},
+            {"path": "copy", "verb": "set", "readKeys": ["value"]},
+            {"path": "extra", "verb": "set", "readKeys": ["value"]}
+          ],
+          "overwrite": {"value": 7, "copy": 7, "extra": null}
+        }
+      ]
+    }
+  }
+}

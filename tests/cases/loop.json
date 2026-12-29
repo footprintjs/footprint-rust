@@ -1,0 +1,34 @@
+{
+  "id": "loop",
+  "purpose": "Revisit the same stage until the counter reaches two. Each visit has a distinct runtime ID.",
+  "chart": [
+    {"id": "seed", "ops": [{"op": "set", "key": "count", "value": 0}]},
+    {"id": "step", "ops": [{"op": "add", "key": "count", "from": "count", "value": 1}]},
+    {"id": "check", "loopTo": "step", "until": {"key": "count", "gte": 2}}
+  ],
+  "expect": {
+    "state": {"count": 2},
+    "record": {
+      "initialState": {},
+      "commitLog": [
+        {
+          "runtimeStageId": "seed#0",
+          "trace": [{"path": "count", "verb": "set", "readKeys": []}],
+          "overwrite": {"count": 0}
+        },
+        {
+          "runtimeStageId": "step#1",
+          "trace": [{"path": "count", "verb": "set", "readKeys": ["count"]}],
+          "overwrite": {"count": 1}
+        },
+        {"runtimeStageId": "check#2", "trace": []},
+        {
+          "runtimeStageId": "step#3",
+          "trace": [{"path": "count", "verb": "set", "readKeys": ["count"]}],
+          "overwrite": {"count": 2}
+        },
+        {"runtimeStageId": "check#4", "trace": []}
+      ]
+    }
+  }
+}

@@ -155,7 +155,9 @@ where
         .unwrap_or(usize::MAX)
         .min(root.options.max_concurrency);
     if policy == FailurePolicy::BestEffort {
-        return crate::parallel::parallel(limit, jobs, |job| perform(job, None).0);
+        // Drain callbacks already in progress. Do not admit queued jobs after
+        // a refusal, even when ordinary errors are local to a branch.
+        return crate::parallel::parallel(limit, jobs, &root.refusal, |job| perform(job, None).0);
     }
     let n = jobs.len();
     let group = Arc::new(Group::default());
@@ -171,6 +173,7 @@ where
             let permit = Permit::acquire()?;
             let group = group.clone();
             let parent = root.branch.clone();
+            let refusal = root.refusal.clone();
             let queue = pending.clone();
             let perform = perform.clone();
             let tx = tx.clone();
@@ -180,7 +183,7 @@ where
                     loop {
                         let job = {
                             let mut jobs = queue.lock().unwrap();
-                            if group.stopped.get().is_some() {
+                            if group.stopped.get().is_some() || refusal.first().is_some() {
                                 return;
                             }
                             let Some(job) = jobs.next() else { return };
@@ -195,7 +198,7 @@ where
                             catch_unwind(AssertUnwindSafe(|| perform(job, Some(branch.clone()))));
                         // Dequeue, first failure and completion order share one lock.
                         let _order = queue.lock().unwrap();
-                        if group.stopped.get().is_some() {
+                        if group.stopped.get().is_some() || refusal.first().is_some() {
                             return;
                         }
                         branch.finished.store(true, Ordering::Release);
@@ -233,7 +236,16 @@ where
                         break;
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => root.check()?,
+                // Unlike fail-fast cancellation, refusal lets admitted callbacks
+                // exit normally. They no longer publish completion messages.
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let status = root.check();
+                    if root.refusal.first().is_some() {
+                        break;
+                    }
+                    status?;
+                }
+                Err(_) if root.refusal.first().is_some() => break,
                 Err(_) => return Err(Error("fork worker disconnected".into())),
             }
         }
@@ -244,6 +256,7 @@ where
                     .map_err(|_| Error("fork worker panicked".into()))?;
             }
         }
+        root.refusal.check()?;
         Ok(completed)
     })();
     if let Err(e) = &result {

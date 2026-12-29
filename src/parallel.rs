@@ -69,6 +69,7 @@ impl ItemBatch {
 fn for_each_job<T: Send>(
     limit: usize,
     jobs: impl ExactSizeIterator<Item = T> + Send,
+    admit: impl Fn() -> bool + Sync,
     perform: impl Fn(T) + Sync,
 ) -> Result<()> {
     let workers_count = limit.min(jobs.len());
@@ -77,10 +78,17 @@ fn for_each_job<T: Send>(
         let mut workers = vec![];
         for _ in 0..workers_count {
             let perform = &perform;
+            let admit = &admit;
             let worker = thread::Builder::new()
                 .spawn_scoped(scope, move || {
                     loop {
-                        let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).next();
+                        let job = {
+                            let mut queue = jobs.lock().unwrap_or_else(|e| e.into_inner());
+                            if !admit() {
+                                break;
+                            }
+                            queue.next()
+                        };
                         let Some(job) = job else { break };
                         perform(job);
                     }
@@ -103,13 +111,20 @@ fn for_each_job<T: Send>(
 pub(crate) fn parallel<T: Send, U: Send>(
     limit: usize,
     jobs: Vec<T>,
+    refusal: &crate::refusal::Refusal,
     perform: impl Fn(T) -> U + Sync,
 ) -> Result<Vec<U>> {
     let (tx, rx) = mpsc::channel();
-    for_each_job(limit, jobs.into_iter(), |job| {
-        let _ = tx.send(perform(job));
-    })?;
+    for_each_job(
+        limit,
+        jobs.into_iter(),
+        || refusal.first().is_none(),
+        |job| {
+            let _ = tx.send(perform(job));
+        },
+    )?;
     drop(tx);
+    refusal.check()?;
     Ok(rx.into_iter().collect())
 }
 
@@ -123,14 +138,17 @@ pub(crate) fn map_ordered<T: Send, U: Send>(
     let mut slots: Vec<Option<U>> = std::iter::repeat_with(|| None).take(values.len()).collect();
     let first = std::sync::Mutex::new(None);
     let jobs = values.into_iter().enumerate().zip(slots.iter_mut());
-    for_each_job(limit, jobs, |((index, item), slot)| {
-        match work(index, item) {
+    for_each_job(
+        limit,
+        jobs,
+        || true,
+        |((index, item), slot)| match work(index, item) {
             Ok(output) => *slot = Some(output),
             Err(error) => {
                 first.lock().unwrap().get_or_insert(error);
             }
-        }
-    })?;
+        },
+    )?;
     if let Some(error) = first.into_inner().unwrap() {
         return Err(error);
     }

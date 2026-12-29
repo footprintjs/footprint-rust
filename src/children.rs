@@ -85,15 +85,18 @@ impl ChildSession {
         {
             return Err(Error("child revision mismatch".into()));
         }
-        let p = crate::execution::VerifiedCheckpoint::claim(&mut self.waiting)?;
+        let p = crate::execution::VerifiedCheckpoint::new(p.clone())?;
         match f.resume_checked(p, answer, opts) {
             Ok(o) => {
+                self.waiting = None;
                 self.accept(o);
                 Ok(())
             }
-            Err(e) => {
+            Err(crate::execution::Halt::Refused(e)) => Err(e),
+            Err(crate::execution::Halt::Failed(failure)) => {
+                self.waiting = None;
                 self.failed = true;
-                Err(e)
+                Err(failure.error)
             }
         }
     }

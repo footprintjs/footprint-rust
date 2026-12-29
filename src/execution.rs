@@ -153,17 +153,9 @@ impl Checkpoint {
 pub(crate) struct VerifiedCheckpoint(Checkpoint);
 
 impl VerifiedCheckpoint {
-    fn new(p: Checkpoint) -> Result<Self> {
+    pub(crate) fn new(p: Checkpoint) -> Result<Self> {
         p.verify()?;
         Ok(Self(p))
-    }
-
-    pub(crate) fn claim(waiting: &mut Option<Checkpoint>) -> Result<Self> {
-        let p = waiting
-            .as_ref()
-            .ok_or_else(|| Error("missing child wait".into()))?;
-        p.verify()?;
-        Ok(Self(waiting.take().expect("verified wait")))
     }
 }
 
@@ -191,6 +183,21 @@ pub struct Failure {
     pub run: Run,
     pub runtime_stage_id: String,
 }
+// Only the owning resume attempt can grant another try. An application can
+// construct a public error of the same kind or forward one from a separate run.
+pub(crate) enum Halt {
+    Refused(Error),
+    Failed(Box<Failure>),
+}
+impl Halt {
+    pub(crate) fn error(self) -> Error {
+        match self {
+            Self::Refused(e) => e,
+            Self::Failed(f) => f.error,
+        }
+    }
+}
+
 /// A mutable executor provides exclusive access during one run or resume.
 pub struct Executor<'a> {
     pub(crate) flow: &'a Flow,
@@ -240,7 +247,11 @@ impl<'a> Executor<'a> {
     }
     fn drive(&mut self, resume: Option<(VerifiedCheckpoint, Value)>) -> Result<Outcome> {
         self.journal.clear();
-        self.last = None;
+        // Keep the verified wait, including on a fresh executor. Checkpoint
+        // frames are shared until the resumed machine needs mutable state.
+        self.last = resume
+            .as_ref()
+            .map(|(checked, _)| Outcome::Paused(checked.0.clone()));
         self.failure = None;
         let options = self.options.clone().observe(self.journal.clone());
         match self.flow.drive(options, resume) {
@@ -248,7 +259,9 @@ impl<'a> Executor<'a> {
                 self.last = Some(out.clone());
                 Ok(out)
             }
-            Err(failure) => {
+            Err(Halt::Refused(error)) => Err(error),
+            Err(Halt::Failed(failure)) => {
+                self.last = None;
                 let err = failure.error.clone();
                 self.failure = Some(*failure);
                 Err(err)
@@ -417,7 +430,7 @@ impl Flow {
         self.start(options)?.complete()
     }
     pub fn start(&self, options: Options) -> Result<Outcome> {
-        self.drive(options, None).map_err(|f| f.error)
+        self.drive(options, None).map_err(Halt::error)
     }
     pub fn resume(
         &self,
@@ -426,6 +439,7 @@ impl Flow {
         options: Options,
     ) -> Result<Outcome> {
         self.resume_checked(VerifiedCheckpoint::new(checkpoint)?, answer, options)
+            .map_err(Halt::error)
     }
     /// Decode and resume a trusted saved checkpoint with one verification.
     /// Use Checkpoint::load when the caller needs to inspect it first.
@@ -437,9 +451,8 @@ impl Flow {
         checkpoint: VerifiedCheckpoint,
         answer: Value,
         options: Options,
-    ) -> Result<Outcome> {
+    ) -> std::result::Result<Outcome, Halt> {
         self.drive(options, Some((checkpoint, answer)))
-            .map_err(|f| f.error)
     }
     pub fn spawn(self: Arc<Self>, options: Options) -> Result<Detached> {
         thread::Builder::new()
@@ -451,7 +464,7 @@ impl Flow {
         &self,
         options: Options,
         resume: Option<(VerifiedCheckpoint, Value)>,
-    ) -> std::result::Result<Outcome, Box<Failure>> {
+    ) -> std::result::Result<Outcome, Halt> {
         drive_with(Some(self), options, resume, |run, machine| {
             self.walk(run, machine, "", 0)
         })
@@ -465,11 +478,12 @@ pub(crate) fn drive_with(
     options: Options,
     resume: Option<(VerifiedCheckpoint, Value)>,
     execute: impl FnOnce(&mut Run, &mut Machine) -> Result<()>,
-) -> std::result::Result<Outcome, Box<Failure>> {
+) -> std::result::Result<Outcome, Halt> {
     let mut run = Run::default();
     let mut current = "root".to_owned();
     let mut log = None;
     let mut lifecycle = None;
+    let mut refused = false;
     let started = std::time::Instant::now();
     let result = (|| {
         if let Some(chart) = chart {
@@ -491,6 +505,12 @@ pub(crate) fn drive_with(
             return Err(Error("a sink requires recording".into()));
         }
         let mut machine = Machine::new(Context::root(options, chart.and_then(|f| f.budget))?);
+        if resume.is_some() {
+            machine.root.refusal = crate::refusal::Refusal::enabled();
+            if let Some(log) = &mut machine.root.log {
+                log.refusal = machine.root.refusal.clone();
+            }
+        }
         if !machine.root.options.observers.is_empty() {
             let o = &machine.root.options;
             machine.root.emit(crate::EventKind::RunStart,json!({"runId":machine.root.run_id(),"resume":resume.is_some(),"trace":machine.root.correlation(),"recording":o.recording,"attribution":o.track_reads,"capture":o.capture}));
@@ -541,6 +561,13 @@ pub(crate) fn drive_with(
         }
         let result = execute(&mut run, &mut machine);
         current = machine.current;
+        if let Some(failure) = machine.root.refusal.close_failure() {
+            return Err(failure.clone());
+        }
+        if let Some(reason) = machine.root.refusal.first() {
+            refused = true;
+            return Err(reason.clone());
+        }
         if let Err(err) = result {
             machine
                 .root
@@ -581,6 +608,8 @@ pub(crate) fn drive_with(
         match log.close(kind) {
             Ok(()) => result,
             Err(e) => {
+                // Never turn a failed storage close into a retryable wait.
+                refused = false;
                 if let Ok(Outcome::Complete(saved)) = result {
                     run = saved
                 }
@@ -591,14 +620,17 @@ pub(crate) fn drive_with(
         result
     };
     if let Some(ctx) = lifecycle {
-        ctx.emit(crate::EventKind::RunEnd,json!({"runId":ctx.run_id(),"outcome":match &result{Ok(Outcome::Complete(_))=>"ok",Ok(Outcome::Paused(_))=>"paused",Err(_)=>"failed"},"durationMicros":started.elapsed().as_micros()as u64}))
+        ctx.emit(crate::EventKind::RunEnd,json!({"runId":ctx.run_id(),"outcome":match &result{Ok(Outcome::Complete(_))=>"ok",Ok(Outcome::Paused(_))=>"paused",Err(_) if refused=>"paused",Err(_)=>"failed"},"durationMicros":started.elapsed().as_micros()as u64}))
     }
     result.map_err(|error| {
-        Box::new(Failure {
+        if refused {
+            return Halt::Refused(error);
+        }
+        Halt::Failed(Box::new(Failure {
             error,
             run,
             runtime_stage_id: current,
-        })
+        }))
     })
 }
 
@@ -608,6 +640,7 @@ impl Run {
         ctx: &Context,
         mut pending: crate::scope::Pending,
     ) -> Result<()> {
+        ctx.refusal.check()?;
         for (id, r) in pending.children.drain(..) {
             self.attach_child(ctx, &id, r)?
         }

@@ -1,0 +1,32 @@
+{
+  "id": "sequence",
+  "purpose": "Each stage sees the previous commit. A copied value survives later writes.",
+  "chart": [
+    {"id": "load", "ops": [{"op": "set", "key": "units", "value": 2}]},
+    {"id": "save", "ops": [{"op": "copy", "key": "before", "from": "units"}]},
+    {"id": "bump", "ops": [{"op": "add", "key": "units", "from": "units", "value": 3}]}
+  ],
+  "expect": {
+    "state": {"units": 5, "before": 2},
+    "record": {
+      "initialState": {},
+      "commitLog": [
+        {
+          "runtimeStageId": "load#0",
+          "trace": [{"path": "units", "verb": "set", "readKeys": []}],
+          "overwrite": {"units": 2}
+        },
+        {
+          "runtimeStageId": "save#1",
+          "trace": [{"path": "before", "verb": "set", "readKeys": ["units"]}],
+          "overwrite": {"before": 2}
+        },
+        {
+          "runtimeStageId": "bump#2",
+          "trace": [{"path": "units", "verb": "set", "readKeys": ["units"]}],
+          "overwrite": {"units": 5}
+        }
+      ]
+    }
+  }
+}

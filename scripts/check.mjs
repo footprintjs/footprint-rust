@@ -2,7 +2,7 @@
 import { execFileSync } from 'node:child_process';
 
 import assert from 'node:assert/strict';
-import { checkPin, root, runner, trace } from './reference.mjs';
+import { checkPin, reference, root, runner, trace } from './reference.mjs';
 function run(bin, args, cwd = root) {
   const out = execFileSync(bin, args, {
     cwd,
@@ -101,7 +101,7 @@ assert.match(upstream, /^ok [0-9]+ - the probe can link shared and per-crate Car
 assert.match(upstream, /# skipped 0\b/);
 for (const [name, pattern] of [
   ['v16', /PASS M 24 release controls/],
-  ['b05/check', /PASS B05 FootPrintJS 17\.0\.0/],
+  ['b05/check', /^PASS B05 FootPrintJS (\S+) full and delta, fail-fast and best effort$/m],
   ['refusal', /PASS 18 corrected answers after refusal/],
   ['terminal-resume', /PASS JS-06 8 terminal resumes/],
   ['verify', /9\/9 Rust/],
@@ -117,6 +117,9 @@ for (const [name, pattern] of [
 ]) {
   const result = run(process.execPath, ['scripts/' + name + '.mjs']);
   assert.match(result, pattern);
+  if (name === 'b05/check') {
+    assert.equal(result.match(pattern)[1], reference('footprintjs/package.json').version);
+  }
   if (name === 'compatibility') {
     assert.match(result, /PASS H02 8 decision/);
     assert.match(result, /PASS H02 12 absent-read/);

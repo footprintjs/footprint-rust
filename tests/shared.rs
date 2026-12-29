@@ -12,7 +12,11 @@ fn check(name: &str) {
     if let Some(spec) = env::var_os("FOOTPRINT_SPEC") {
         let path = PathBuf::from(spec).join("cases").join(&file);
         let source = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        assert!(bytes == source, "bundled case differs from {}", path.display());
+        assert!(
+            bytes == source,
+            "bundled case differs from {}",
+            path.display()
+        );
     }
     let fixture: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(fixture["id"], name);

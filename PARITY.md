@@ -28,7 +28,7 @@ library comparisons outside the shared contract.
 
 ## G05 native matrix
 
-All six [G05 jobs](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51751353637) passed on the [source snapshot](https://github.com/footprintjs/footprint-rs-g05/commit/5b2caf21afd61a2a9e8dc6c0d325e235f1c24f89). The snapshot matched all 153 expected paths, modes and Git blob IDs. Each job passed 240 Rust checks in debug and 240 in release, 20 stress rounds, nine shared replays, 23 live comparisons, 256 generated cases and 24 FootPrintJS 16 controls. Every host ran the compact write, replay validation, allocation and child resume checks in both builds. The timing comparison ran only on the local Mac. Saved jobs · Previous Phase R run
+All six [G05 jobs](https://github.com/footprintjs/footprint-rs-g05/actions/runs/51751353637) passed on the [source snapshot](https://github.com/footprintjs/footprint-rs-g05/commit/5b2caf21afd61a2a9e8dc6c0d325e235f1c24f89). The snapshot matched all 153 expected paths, modes and Git blob IDs. Each job passed 240 Rust checks in debug and 240 in release, 20 stress rounds, nine shared replays, 23 live comparisons, 256 generated cases and 24 FootPrintJS 16 controls. Every host ran the compact write, replay validation, allocation and child resume checks in both builds. The timing comparison ran only on the local Mac.
 
 | Runner | Native Rust host | Rust 1.88.0 | Rust 1.100.1 |
 | --- | --- | --- | --- |
@@ -38,7 +38,7 @@ All six [G05 jobs](https://github.com/footprintjs/footprint-rs-g05/actions/runs/
 
 Rust 1.100.1 also passed on a local Apple Silicon Mac running macOS 26.7.3. The earlier negative controls rejected a deliberately incorrect host and compiler version. Rust 1.88 is the declared minimum. The matrix tests two exact releases. Other targets and intermediate releases remain unverified.
 
-The [workflow](scripts/g05.yml) runs in a dedicated private repository on pushes to its main branch or manual dispatch. It checks a source-only snapshot, with no automatic sync from the development repositories. Its jobs install the locked dependencies, verify the native host and toolchain, then run the checks below with 256 generated cases and 20 stress rounds. Logs, the result summary and any reduced failing cases are retained as job artifacts for 14 days.
+The [workflow](scripts/g05.yml) runs in the [public G05 test repository](https://github.com/footprintjs/footprint-rs-g05) on pushes to its main branch or manual dispatch. It checks a source-only snapshot, with no automatic sync from the development repositories. Its jobs install the locked dependencies, verify the native host and toolchain, then run the checks below with 256 generated cases and 20 stress rounds. Logs, the result summary and any reduced failing cases are retained as job artifacts for 14 days.
 
 ## Phase S · Recording and checkpoints
 
@@ -186,6 +186,7 @@ done
 for mode in off delta full; do
   /usr/bin/time -l target/release/examples/item_bench buffered "$mode"
 done
+# Optional historical comparison. Requires the separate study folder and previous binary.
 node ../footprint-rust-parity/checkpoint-exchange.mjs "$OLD_ITEM_RECOVERY" target/release/examples/item_recovery
 ```
 
@@ -302,7 +303,7 @@ cargo run --release --locked --example inspection
 
 For Windows PowerShell, set `$env:CASES = "256"` and `$env:ROUNDS = "20"` before running `node scripts/platform.mjs`. The runner writes logs and `result.json` under `target/g05` unless `G05_EVIDENCE` is set. Use `npm --prefix ../footprint-spec/runners/typescript ci --ignore-scripts` for the default sibling layout.
 
-For Rust-only checks, run `cargo test --locked` and `cargo test --locked --release`. The standalone reference probe is deliberately outside the green gate. All four commands below exit 0 on this pin.
+For Rust-only checks, run `cargo test --locked` and `cargo test --locked --release`. The following four historical probes need a separate local study folder, `../footprint-rust-parity`. They are outside the distributed project and the required test suite. All four passed during the original reference comparison.
 
 ```sh
 node ../footprint-rust-parity/reproduce.mjs "${FOOTPRINT_SPEC:-../footprint-spec}/runners/typescript" --check

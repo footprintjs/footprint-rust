@@ -308,7 +308,7 @@ impl Record {
                         Verb::Merge => crate::scope::merge_fields(
                             state.entry(part).or_insert(Value::Null),
                             value,
-                        )?,
+                        ),
                         Verb::Append => state
                             .get_mut(part)
                             .and_then(Value::as_array_mut)

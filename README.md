@@ -315,6 +315,11 @@ fn main() -> Result<()> {
 - `Scope::value`, `put`, `edit` and `remove` work with typed keys. Dotted reads
   can traverse objects and arrays. Writes use a root key. The lower-level
   `set`, `merge`, `append` and `delete` produce distinct write verbs.
+- A merge copies an incoming list unchanged when the old value is missing
+  or is not a list. An empty list clears the field. Otherwise, merging two
+  lists keeps the first occurrence of each primitive and all occurrences of
+  objects and lists. An object patch on a list starts with the numbered
+  fields of that list. Append still keeps duplicates.
 - `Options::with_resource` shares native resources by concrete type. The
   [typed scope example](examples/typed.rs) borrows the same allocation in two
   branches. Resources stay outside records and checkpoints. Supply them again
@@ -619,3 +624,11 @@ The [original nine-case trial](RESULTS.md) covers the earlier 0.1 version.
 ## License
 
 Available under the [MIT license](LICENSE).
+
+## Migration from 0.2.0
+
+When the above list rules affect saved runs, finish those runs with 0.2.0
+before upgrading. Replaying an older merge delta with these rules can give a
+different result from the state stored in an older checkpoint. Give the next
+deployment a distinct revision in its options. An explicit set replaces a
+whole list consistently in either version. The record format is unchanged.

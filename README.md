@@ -627,8 +627,16 @@ Available under the [MIT license](LICENSE).
 
 ## Migration from 0.2.0
 
-When the above list rules affect saved runs, finish those runs with 0.2.0
-before upgrading. Replaying an older merge delta with these rules can give a
-different result from the state stored in an older checkpoint. Give the next
-deployment a distinct revision in its options. An explicit set replaces a
-whole list consistently in either version. The record format is unchanged.
+Finish affected runs on 0.2.0 before upgrading. Assign the new deployment
+a different `Options::revision` so it refuses older checkpoints. Keep the
+original engine available for replaying historical records. The default
+revision alone cannot detect this upgrade.
+
+For example, 0.2.0 stores `[1,2]` when merging `[1,1,2]` into a missing
+field. Resuming that checkpoint with the same revision keeps `[1,2]` in
+memory, but the recorded patch replays as `[1,1,2]`. An object merged over
+a list can similarly recover numbered fields only on replay. An old empty
+list patch that produced no recorded change cannot be reconstructed.
+
+For new runs, an explicit set replaces a whole list consistently in either
+version. The record format is unchanged.

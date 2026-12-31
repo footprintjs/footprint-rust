@@ -627,16 +627,22 @@ Available under the [MIT license](LICENSE).
 
 ## Migration from 0.2.0
 
-Finish affected runs on 0.2.0 before upgrading. Assign the new deployment
-a different `Options::revision` so it refuses older checkpoints. Keep the
-original engine available for replaying historical records. The default
-revision alone cannot detect this upgrade.
+Resume a trusted checkpoint with the same application revision, flow and options.
+Keep the original file. The engine checks its integrity before resuming and
+does the conversion in memory. New saves mark the merge rules in their private
+settings. Use the new engine to resume them. The public record format stays
+the same.
 
-For example, 0.2.0 stores `[1,2]` when merging `[1,1,2]` into a missing
-field. Resuming that checkpoint with the same revision keeps `[1,2]` in
-memory, but the recorded patch replays as `[1,1,2]`. An object merged over
-a list can similarly recover numbered fields only on replay. An old empty
-list patch that produced no recorded change cannot be reconstructed.
+For example, 0.2.0 stored `[1,2]` when merging `[1,1,2]` into a missing
+field. A resumed run now records that earlier result as a set with the same
+stage ID and read keys. Compatible merges keep their patches. A later
+overwrite cannot erase the earlier result from replay. An old operation that
+produced no recorded change remains absent. Edits made after resume use the
+current rules.
 
-For new runs, an explicit set replaces a whole list consistently in either
-version. The record format is unchanged.
+The unpublished array-merge draft wrote no version marker either. The engine
+uses the saved values to identify those rules when possible. If both versions
+could have produced the same save, it uses **0.2.0 history**. Finish runs from
+that draft on the draft if their earlier history matters. If the evidence
+conflicts, resume on the original engine. Keep that engine available for
+standalone records already exported without a checkpoint.

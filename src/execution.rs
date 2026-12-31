@@ -1,4 +1,5 @@
 mod checksum;
+mod migration;
 mod placements;
 use crate::{Context, Error, Flow, Journal, Options, Result, Run, Scope, State, check_name};
 use placements::{Placements, placements};
@@ -72,8 +73,15 @@ impl Checkpoint {
     pub fn occurrence(&self) -> &str {
         self.frames.back().map_or("", |f| f.address.as_str())
     }
-    pub(crate) fn settings(o: &Options) -> Value {
-        json!({"input":o.input,"defaults":o.defaults,"initial":o.initial_state,"readonly":o.read_only,"protection":o.protection,"mask":o.redacted_keys,"track":o.track_reads,"recording":o.recording,"encoding":o.encoding,"capture":o.capture,"policy":o.failure_policy,"qualified":o.qualify_branches,"countEdges":o.count_back_edges,"maxDepth":o.max_depth.to_string(),"maxStages":o.max_stages.to_string(),"iterations":o.max_iterations.to_string()})
+    fn settings(o: &Options) -> Value {
+        json!({"mergeRules":1,"input":o.input,"defaults":o.defaults,"initial":o.initial_state,"readonly":o.read_only,"protection":o.protection,"mask":o.redacted_keys,"track":o.track_reads,"recording":o.recording,"encoding":o.encoding,"capture":o.capture,"policy":o.failure_policy,"qualified":o.qualify_branches,"countEdges":o.count_back_edges,"maxDepth":o.max_depth.to_string(),"maxStages":o.max_stages.to_string(),"iterations":o.max_iterations.to_string()})
+    }
+    pub(crate) fn matches_settings(&self, options: &Options) -> bool {
+        let mut expected = Self::settings(options);
+        if self.settings.get("mergeRules").is_none() {
+            expected.as_object_mut().unwrap().remove("mergeRules");
+        }
+        self.settings == expected
     }
     // Accidental corruption check only. Checkpoints must be kept in trusted storage.
     fn checksum(&self) -> Result<u64> {
@@ -96,6 +104,10 @@ impl Checkpoint {
             self.version == 2 || self.version == 1 && self.answers.is_empty()
         };
         if !compatible
+            || self
+                .settings
+                .get("mergeRules")
+                .is_some_and(|v| v.as_u64() != Some(1))
             || self.revision.is_empty()
             || self.frames.is_empty()
             || self.execution_count == 0
@@ -522,7 +534,7 @@ pub(crate) fn drive_with(
             lifecycle = Some(machine.root.clone());
         }
         if let Some((VerifiedCheckpoint(p), answer)) = resume {
-            if p.settings != Checkpoint::settings(&machine.root.options)
+            if !p.matches_settings(&machine.root.options)
                 || p.revision != machine.root.options.revision
             {
                 return Err(Error("checkpoint settings or revision mismatch".into()));
@@ -541,6 +553,9 @@ pub(crate) fn drive_with(
             }
             machine.visits = p.visit_counts;
             machine.frames = Arc::unwrap_or_clone(p.frames);
+            if p.settings.get("mergeRules").is_none() {
+                migration::restore(&mut machine.frames)?;
+            }
             machine.answer = Some(crate::questions::Answered {
                 question: p.pause_data,
                 answer,

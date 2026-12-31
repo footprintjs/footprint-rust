@@ -259,70 +259,82 @@ impl Record {
         }
         let mut root = Value::Object(self.initial_state.clone());
         for bundle in &self.commit_log[..count] {
-            for row in &bundle.trace {
-                let mut parts = row.path.split('\u{1f}').peekable();
-                let mut payload = if row.verb == Verb::Merge {
-                    &bundle.updates
-                } else {
-                    &bundle.overwrite
-                };
-                let mut dest = &mut root;
-                let bad = || {
-                    Error(format!(
-                        "invalid record path {} at {}",
-                        row.path, bundle.runtime_stage_id
-                    ))
-                };
-                while let Some(part) = parts.next() {
-                    if parts.peek().is_some() {
-                        if row.verb == Verb::Delete && dest.get(part).is_none() {
-                            break;
-                        }
-                        if row.verb != Verb::Delete {
-                            payload = payload
-                                .get(part)
-                                .and_then(Value::as_object)
-                                .ok_or_else(bad)?
-                        }
-                        dest = dest
-                            .as_object_mut()
-                            .ok_or_else(bad)?
-                            .entry(part)
-                            .or_insert_with(|| json!({}));
-                        continue;
-                    }
-                    let state = dest.as_object_mut().ok_or_else(bad)?;
-                    if row.verb == Verb::Delete {
-                        state.remove(part);
-                        break;
-                    }
-                    if bundle.redacted_paths.contains(&row.path) {
-                        state.insert(part.into(), json!("REDACTED"));
-                        break;
-                    }
-                    let value = payload.get(part).ok_or_else(bad)?;
-                    match row.verb {
-                        Verb::Set => {
-                            state.insert(part.into(), value.clone());
-                        }
-                        Verb::Merge => crate::scope::merge_fields(
-                            state.entry(part).or_insert(Value::Null),
-                            value,
-                        ),
-                        Verb::Append => state
-                            .get_mut(part)
-                            .and_then(Value::as_array_mut)
-                            .ok_or_else(bad)?
-                            .extend_from_slice(value.as_array().ok_or_else(bad)?),
-                        Verb::Delete => unreachable!(),
-                    }
-                    break;
-                }
-            }
+            bundle.replay_into(&mut root, |_, target, patch| {
+                crate::scope::merge_fields(target, patch)
+            })?;
         }
         root.as_object_mut()
             .map(std::mem::take)
             .ok_or_else(|| Error("invalid root".into()))
+    }
+}
+
+impl crate::Bundle {
+    // Checkpoint migration must replay paths, appends and masks exactly as
+    // ordinary readers do. Only the historical merge rule differs.
+    pub(crate) fn replay_into(
+        &self,
+        root: &mut Value,
+        mut merge: impl FnMut(usize, &mut Value, &Value),
+    ) -> Result<()> {
+        for (index, row) in self.trace.iter().enumerate() {
+            let mut parts = row.path.split('\u{1f}').peekable();
+            let mut payload = if row.verb == Verb::Merge {
+                &self.updates
+            } else {
+                &self.overwrite
+            };
+            let mut dest = &mut *root;
+            let bad = || {
+                Error(format!(
+                    "invalid record path {} at {}",
+                    row.path, self.runtime_stage_id
+                ))
+            };
+            while let Some(part) = parts.next() {
+                if parts.peek().is_some() {
+                    if row.verb == Verb::Delete && dest.get(part).is_none() {
+                        break;
+                    }
+                    if row.verb != Verb::Delete {
+                        payload = payload
+                            .get(part)
+                            .and_then(Value::as_object)
+                            .ok_or_else(bad)?
+                    }
+                    dest = dest
+                        .as_object_mut()
+                        .ok_or_else(bad)?
+                        .entry(part)
+                        .or_insert_with(|| json!({}));
+                    continue;
+                }
+                let state = dest.as_object_mut().ok_or_else(bad)?;
+                if row.verb == Verb::Delete {
+                    state.remove(part);
+                    break;
+                }
+                if self.redacted_paths.contains(&row.path) {
+                    state.insert(part.into(), json!("REDACTED"));
+                    break;
+                }
+                let value = payload.get(part).ok_or_else(bad)?;
+                match row.verb {
+                    Verb::Set => {
+                        state.insert(part.into(), value.clone());
+                    }
+                    Verb::Merge => merge(index, state.entry(part).or_insert(Value::Null), value),
+                    Verb::Append => state
+                        .get_mut(part)
+                        .and_then(Value::as_array_mut)
+                        .ok_or_else(bad)?
+                        .extend_from_slice(value.as_array().ok_or_else(bad)?),
+                    Verb::Delete => unreachable!(),
+                }
+                break;
+            }
+        }
+        Ok(())
     }
 }
 

@@ -79,7 +79,7 @@ impl ChildSession {
             .get(&self.implementation)
             .ok_or_else(|| Error("missing child implementation".into()))?;
         let p = self.waiting.as_ref().expect("matched");
-        if p.settings != Checkpoint::settings(&opts)
+        if !p.matches_settings(&opts)
             || p.revision != opts.revision
             || !f.matches_checkpoint_shape(&p.chart)
         {

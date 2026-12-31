@@ -465,6 +465,10 @@ pub(crate) fn descend<'v, 'p>(
 }
 
 impl Pending {
+    pub(crate) fn saved_edit(&self, key: &str) -> Option<&Value> {
+        self.changes.get(key)?.as_ref()
+    }
+
     pub(crate) fn restored(mut self) -> Self {
         self.changes.upgrade();
         self

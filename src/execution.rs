@@ -1,4 +1,8 @@
 mod checksum;
+mod commit;
+mod machine;
+mod migration;
+pub(crate) use migration::finish_legacy_merges;
 mod placements;
 use crate::{Context, Error, Flow, Journal, Options, Result, Run, Scope, State, check_name};
 use placements::{Placements, placements};
@@ -39,6 +43,9 @@ pub(crate) struct Placement {
     pub reads: Vec<String>,
     pub attempts: Vec<String>,
     pub pending: crate::scope::Pending,
+    // Old parent edits can outlive more than one pause of the same child.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy_merges: Vec<String>,
     pub shape: Value,
 }
 
@@ -72,8 +79,15 @@ impl Checkpoint {
     pub fn occurrence(&self) -> &str {
         self.frames.back().map_or("", |f| f.address.as_str())
     }
-    pub(crate) fn settings(o: &Options) -> Value {
-        json!({"input":o.input,"defaults":o.defaults,"initial":o.initial_state,"readonly":o.read_only,"protection":o.protection,"mask":o.redacted_keys,"track":o.track_reads,"recording":o.recording,"encoding":o.encoding,"capture":o.capture,"policy":o.failure_policy,"qualified":o.qualify_branches,"countEdges":o.count_back_edges,"maxDepth":o.max_depth.to_string(),"maxStages":o.max_stages.to_string(),"iterations":o.max_iterations.to_string()})
+    fn settings(o: &Options) -> Value {
+        json!({"mergeRules":1,"input":o.input,"defaults":o.defaults,"initial":o.initial_state,"readonly":o.read_only,"protection":o.protection,"mask":o.redacted_keys,"track":o.track_reads,"recording":o.recording,"encoding":o.encoding,"capture":o.capture,"policy":o.failure_policy,"qualified":o.qualify_branches,"countEdges":o.count_back_edges,"maxDepth":o.max_depth.to_string(),"maxStages":o.max_stages.to_string(),"iterations":o.max_iterations.to_string()})
+    }
+    pub(crate) fn matches_settings(&self, options: &Options) -> bool {
+        let mut expected = Self::settings(options);
+        if self.settings.get("mergeRules").is_none() {
+            expected.as_object_mut().unwrap().remove("mergeRules");
+        }
+        self.settings == expected
     }
     // Accidental corruption check only. Checkpoints must be kept in trusted storage.
     fn checksum(&self) -> Result<u64> {
@@ -96,6 +110,10 @@ impl Checkpoint {
             self.version == 2 || self.version == 1 && self.answers.is_empty()
         };
         if !compatible
+            || self
+                .settings
+                .get("mergeRules")
+                .is_some_and(|v| v.as_u64() != Some(1))
             || self.revision.is_empty()
             || self.frames.is_empty()
             || self.execution_count == 0
@@ -297,114 +315,6 @@ pub(crate) struct Machine {
     // The coordinator assigns occurrence IDs before dispatching any workers.
     control: Option<(String, &'static str, usize)>,
 }
-impl Machine {
-    pub fn new(root: Context) -> Self {
-        Self {
-            count: root.counter.clone(),
-            root,
-            reserved: None,
-            visits: BTreeMap::new(),
-            paused: None,
-            frames: VecDeque::new(),
-            answer: None,
-            answers: Vec::new(),
-            current: "root".into(),
-            branch_results: None,
-            control: None,
-        }
-    }
-    pub fn next(&mut self, prefix: &str, name: &str) -> Result<Context> {
-        self.root.check()?;
-        let key = format!("{prefix}{name}");
-        let index = self
-            .reserved
-            .take()
-            .unwrap_or_else(|| self.count.fetch_add(1, Ordering::Relaxed));
-        let o = &self.root.options;
-        if index >= o.max_stages {
-            return Err(Error(format!(
-                "stage limit {} reached at {key}",
-                o.max_stages
-            )));
-        }
-        let n = self.visits.entry(key.clone()).or_default();
-        *n += 1;
-        if !o.count_back_edges && *n > o.max_iterations {
-            return Err(Error(format!("iteration limit reached at {key}")));
-        }
-        self.current = format!("{key}#{index}");
-        let occurrence = self.root.at(&self.current);
-        if let Some((source, relation, remaining)) = &mut self.control {
-            occurrence.emit(
-                crate::EventKind::Control,
-                json!({"source": source, "relation": relation}),
-            );
-            *remaining -= 1;
-            if *remaining == 0 {
-                self.control = None;
-            }
-        }
-        Ok(occurrence)
-    }
-    pub fn controls(&mut self, relation: &'static str, count: usize) {
-        if count > 0 && !self.root.options.observers.is_empty() {
-            self.control = Some((self.current.clone(), relation, count));
-        }
-    }
-    pub fn back_edge(&mut self, prefix: &str, target: &str) -> Result<()> {
-        self.controls("loop", 1);
-        if self.root.options.count_back_edges {
-            let key = format!("loop:{prefix}{target}");
-            let n = self.visits.entry(key).or_default();
-            *n += 1;
-            if *n > self.root.options.max_iterations {
-                return Err(Error::new(
-                    crate::FailureKind::Limit,
-                    format!("iteration limit reached at {target}"),
-                ));
-            }
-        }
-        Ok(())
-    }
-    pub fn pause(&mut self, id: String, data: Value) {
-        self.paused = Some(Checkpoint {
-            version: 2,
-            integrity: String::new(),
-            nonce: crate::sinks::identity(),
-            revision: self.root.options.revision.clone(),
-            settings: Checkpoint::settings(&self.root.options),
-            paused_stage_id: id,
-            pause_data: data,
-            execution_count: self.count.load(Ordering::Relaxed),
-            visit_counts: std::mem::take(&mut self.visits),
-            chart: Value::Null,
-            answers: std::mem::take(&mut self.answers),
-            marks: self.root.hidden(),
-            operations: self
-                .root
-                .operations
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
-            frames: Arc::default(),
-        })
-    }
-    pub fn capture(&mut self, pc: usize, run: &mut Run, address: String) {
-        if let Some(p) = &mut self.paused {
-            p.frames_mut().push_front(Frame {
-                pc,
-                placements: placements(run),
-                run: std::mem::take(run),
-                address,
-                placement: None,
-                waits: Default::default(),
-                items: None,
-                branch_results: self.branch_results.take(),
-            });
-        }
-    }
-}
-
 impl Flow {
     pub fn executor(&self, options: Options) -> Executor<'_> {
         Executor::new(self, options)
@@ -522,7 +432,7 @@ pub(crate) fn drive_with(
             lifecycle = Some(machine.root.clone());
         }
         if let Some((VerifiedCheckpoint(p), answer)) = resume {
-            if p.settings != Checkpoint::settings(&machine.root.options)
+            if !p.matches_settings(&machine.root.options)
                 || p.revision != machine.root.options.revision
             {
                 return Err(Error("checkpoint settings or revision mismatch".into()));
@@ -541,6 +451,15 @@ pub(crate) fn drive_with(
             }
             machine.visits = p.visit_counts;
             machine.frames = Arc::unwrap_or_clone(p.frames);
+            if p.settings.get("mergeRules").is_none() {
+                let masks = machine.root.hidden();
+                if !machine.root.options.recording {
+                    migration::protect_unrecorded(&machine.root, &masks);
+                }
+                for key in migration::restore(&mut machine.frames, &masks)? {
+                    machine.root.hide(&key);
+                }
+            }
             machine.answer = Some(crate::questions::Answered {
                 question: p.pause_data,
                 answer,
@@ -632,88 +551,6 @@ pub(crate) fn drive_with(
             runtime_stage_id: current,
         }))
     })
-}
-
-impl Run {
-    pub(crate) fn commit(
-        &mut self,
-        ctx: &Context,
-        mut pending: crate::scope::Pending,
-    ) -> Result<()> {
-        ctx.refusal.check()?;
-        for (id, r) in pending.children.drain(..) {
-            self.attach_child(ctx, &id, r)?
-        }
-        let caught = pending.caught.take();
-        pending.mirror_unrecorded(ctx)?;
-        if let Some(bundle) = pending.apply(&mut self.state) {
-            if !ctx.options.observers.is_empty() {
-                ctx.emit(
-                    crate::EventKind::Commit,
-                    json!({"writes":bundle.trace,"tags":bundle.tags}),
-                )
-            }
-            self.save_bundle(ctx, bundle)?
-        }
-        if let Some(caught) = caught {
-            ctx.emit(
-                crate::EventKind::Error,
-                json!({"stage":caught.0,"caughtInto":caught.1}),
-            );
-        }
-        Ok(())
-    }
-    pub(crate) fn save_bundle(&mut self, ctx: &Context, bundle: crate::Bundle) -> Result<()> {
-        self.record.commit_log.push(bundle);
-        let bundle = self.record.commit_log.last().expect("committed");
-        ctx.publish(|| {
-            if let Some(log) = &ctx.log {
-                log.commit(bundle)?
-            }
-            if let Some(slot) = &ctx.progress {
-                let mut progress = slot.lock().unwrap();
-                progress.pending = None;
-                if let Some(item) = &mut progress.item {
-                    // Empty commits and phase markers carry no state changes.
-                    // A nested batch emits them from a temporary, empty run.
-                    if !bundle.trace.is_empty() {
-                        item.state.clone_from(&self.state);
-                    }
-                    item.record.commit_log.push(bundle.clone());
-                }
-            }
-            Ok(())
-        })?
-    }
-    pub(crate) fn phase(&mut self, ctx: &Context, phase: crate::Phase) -> Result<()> {
-        if ctx.options.recording {
-            if !ctx.options.observers.is_empty() {
-                ctx.emit(crate::EventKind::Commit, json!({"phase":phase,"writes":[]}))
-            }
-            self.save_bundle(
-                ctx,
-                crate::Bundle {
-                    runtime_stage_id: ctx.id.clone(),
-                    phase: Some(phase),
-                    ..Default::default()
-                },
-            )?
-        }
-        Ok(())
-    }
-    pub(crate) fn invoke<T>(
-        &mut self,
-        ctx: &Context,
-        action: impl FnOnce(&mut Scope<'_>) -> Result<T>,
-    ) -> Result<T> {
-        let mut scope = Scope::new(&self.state, None, ctx.clone());
-        ctx.check()?;
-        let result = action(&mut scope)?;
-        ctx.check()?;
-        let pending = scope.finish();
-        self.commit(ctx, pending)?;
-        Ok(result)
-    }
 }
 
 pub(crate) fn check_unique(names: &mut std::collections::HashSet<String>, id: &str) -> Result<()> {

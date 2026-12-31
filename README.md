@@ -8,7 +8,7 @@ Add the Git dependency to Cargo.toml to use this release.
 
 ```toml
 [dependencies]
-footprint-rs = { git = "https://github.com/footprintjs/footprint-rust", tag = "v0.2.0" }
+footprint-rs = { git = "https://github.com/footprintjs/footprint-rust", tag = "v0.3.0" }
 ```
 
 Registry publication is disabled.
@@ -315,6 +315,11 @@ fn main() -> Result<()> {
 - `Scope::value`, `put`, `edit` and `remove` work with typed keys. Dotted reads
   can traverse objects and arrays. Writes use a root key. The lower-level
   `set`, `merge`, `append` and `delete` produce distinct write verbs.
+- A merge copies an incoming list unchanged when the old value is missing
+  or is not a list. An empty list clears the field. Otherwise, merging two
+  lists keeps the first occurrence of each primitive and all occurrences of
+  objects and lists. An object patch on a list starts with the numbered
+  fields of that list. Append still keeps duplicates.
 - `Options::with_resource` shares native resources by concrete type. The
   [typed scope example](examples/typed.rs) borrows the same allocation in two
   branches. Resources stay outside records and checkpoints. Supply them again
@@ -619,3 +624,42 @@ The [original nine-case trial](RESULTS.md) covers the earlier 0.1 version.
 ## License
 
 Available under the [MIT license](LICENSE).
+
+## Migration from 0.2.0
+
+Resume a trusted checkpoint with the same application revision, flow and options.
+Keep the original file. The engine checks its integrity before resuming and
+does the conversion in memory. New saves mark the merge rules in their private
+settings. Use the new engine to resume them. The public record format stays
+the same.
+
+For example, 0.2.0 stored `[1,2]` when merging `[1,1,2]` into a missing
+field. A resumed run now records that earlier result as a set with the same
+stage ID and read keys. Compatible merges keep their patches. A later
+overwrite cannot erase the earlier result from replay. An old operation that
+produced no recorded change remains absent. Edits made after resume use the
+current rules.
+
+When restoring an older list, Rust checks the original writes and masks
+under both versions of the merge rules. Set and append keep duplicates.
+A later merge can move a hidden item even if the recorded and live lists
+have the same length. The reader checks visible values before continuing.
+
+When restoring a pending parent edit, the engine masks the original patch
+before it removes duplicates. A hidden item can change position in the live
+list. The record retains the earlier masked result. Further writes and full
+observations protect moved positions as well as the original paths. This
+can hide additional values when a position is reused. An older checkpoint
+made with recording off has no list history. On restore, observations then
+apply a positional mask at every index. For example, `items.2.price` becomes
+`items.*.price`. The application still sees the original values.
+
+Checkpoints contain private application state. Keep them in trusted
+storage. Upgrading cannot change records or events exported earlier.
+
+The unpublished array-merge draft wrote no version marker either. The engine
+uses the saved values to identify those rules when possible. If both versions
+could have produced the same save, it uses **0.2.0 history**. Finish runs from
+that draft on the draft if their earlier history matters. If the evidence
+conflicts, resume on the original engine. Keep that engine available for
+standalone records already exported without a checkpoint.

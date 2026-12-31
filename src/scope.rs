@@ -5,7 +5,7 @@ mod guards;
 mod merge;
 mod writes;
 use changes::Changes;
-pub(crate) use merge::merge_fields;
+pub(crate) use merge::{merge_fields, primitive};
 
 /// A stage reads its pending writes before the committed state.
 pub struct Scope<'a> {

@@ -6,15 +6,15 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 impl Scope<'_> {
-    pub(crate) fn guard_legacy(&self, keys: &[String]) {
+    pub(crate) fn guard_pending_merges(&self, keys: &[String]) {
         if self.hidden.is_empty() {
             return;
         }
-        for k in keys {
-            if let Some(patch) = self.pending.bundle.as_ref().and_then(|b| b.updates.get(k))
-                && let Some(result) = self.pending.saved_edit(k)
-            {
-                self.guard_merge(k, self.base.get(k), patch, result, true);
+        if let Some(bundle) = &self.pending.bundle {
+            for (k, patch) in &bundle.updates {
+                if let Some(result) = self.pending.saved_edit(k) {
+                    self.guard_merge(k, self.base.get(k), patch, result, keys.contains(k));
+                }
             }
         }
     }

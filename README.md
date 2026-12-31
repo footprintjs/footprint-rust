@@ -640,6 +640,11 @@ overwrite cannot erase the earlier result from replay. An old operation that
 produced no recorded change remains absent. Edits made after resume use the
 current rules.
 
+When restoring an older list, Rust checks the original writes and masks
+under both versions of the merge rules. Set and append keep duplicates.
+A later merge can move a hidden item even if the recorded and live lists
+have the same length. The reader checks visible values before continuing.
+
 When restoring a pending parent edit, the engine masks the original patch
 before it removes duplicates. A hidden item can change position in the live
 list. The record retains the earlier masked result. Further writes and full

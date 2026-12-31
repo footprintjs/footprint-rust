@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 // Keep the mask anchored to the source position, even when the entire
 // object moves. An unmasked sibling must still agree exactly.
-fn marker(path: &str, v: &Value, masks: &[String]) -> bool {
+pub(super) fn marker(path: &str, v: &Value, masks: &[String]) -> bool {
     match v {
         Value::Array(a) => a
             .iter()
@@ -20,7 +20,7 @@ fn marker(path: &str, v: &Value, masks: &[String]) -> bool {
     }
 }
 
-fn agrees(path: &str, public: &Value, private: &Value, masks: &[String]) -> bool {
+pub(super) fn agrees(path: &str, public: &Value, private: &Value, masks: &[String]) -> bool {
     if public == private {
         return true;
     }
@@ -43,163 +43,123 @@ fn agrees(path: &str, public: &Value, private: &Value, masks: &[String]) -> bool
     }
 }
 
-// A resumed stage may later read the private list in full. Protect shifted
-// positions on those reads and later writes too. If masked entries collapsed
-// into a single public marker, keep the uncertain positions private.
-pub(super) fn remember(path: &str, public: &Value, live: &Value, guards: &mut Vec<String>) {
-    if public == live {
-        return;
-    }
+// Only a source-proven mask can make list positions uncertain. A public
+// marker and a private duplicate can collapse at *different* indices even
+// when both outputs have the same length.
+pub(super) fn remember(
+    path: &str,
+    public: &Value,
+    live: &Value,
+    origins: &super::origins::Origins<'_>,
+    guards: &mut Vec<String>,
+) {
     match (public, live) {
         (Value::Object(a), Value::Object(b)) => {
             for (k, v) in a {
                 if let Some(t) = b.get(k) {
-                    remember(&format!("{path}.{k}"), v, t, guards);
+                    remember(&format!("{path}.{k}"), v, t, origins, guards);
                 }
             }
         }
-        (Value::Array(a), Value::Array(b)) => {
-            let uncertain = a.len() != b.len() && a.iter().any(|v| v == "REDACTED");
+        (Value::Array(a), Value::Array(b)) if origins.get(path).is_some() => {
             for (i, t) in b.iter().enumerate() {
-                let name = format!("{path}.{i}");
-                if uncertain && a.get(i) != Some(t) {
-                    guards.push(name);
-                } else if let Some(v) = a.get(i) {
-                    remember(&name, v, t, guards)
-                }
+                protect(&format!("{path}.{i}"), a.get(i), t, guards);
             }
         }
-        _ if public == "REDACTED" => guards.push(path.to_owned()),
         _ => {}
     }
 }
 
-/// Count only the appends since the preceding write to each path. An
-/// appended duplicate is never an input to an earlier merge.
-pub(super) fn trailing(record: &crate::Record) -> HashMap<String, usize> {
-    let mut tails = HashMap::new();
-    for bundle in &record.commit_log {
-        for row in &bundle.trace {
-            let key = row.path.replace('\u{1f}', ".");
-            if row.verb != crate::Verb::Append {
-                tails.remove(&key);
-                continue;
-            }
-            let mut parts = row.path.split('\u{1f}');
-            let value = bundle.overwrite.get(parts.next().unwrap());
-            if let Some(a) = parts
-                .fold(value, |v, k| v.and_then(|x| x.get(k)))
-                .and_then(Value::as_array)
-            {
-                *tails.entry(key).or_default() += a.len();
+// Only collect paths, never copy any private data into public history.
+fn protect(path: &str, public: Option<&Value>, live: &Value, guards: &mut Vec<String>) {
+    match (public, live) {
+        (Some(Value::Object(a)), Value::Object(b)) if a.keys().eq(b.keys()) => {
+            for (k, v) in a {
+                protect(&format!("{path}.{k}"), Some(v), &b[k], guards)
             }
         }
+        (Some(Value::Array(a)), Value::Array(b)) if a.len() == b.len() => {
+            for (i, t) in b.iter().enumerate() {
+                protect(&format!("{path}.{i}"), a.get(i), t, guards)
+            }
+        }
+        (Some(v), _) if v == live && v != "REDACTED" => {}
+        _ => guards.push(path.to_owned()),
     }
-    tails
-}
-
-/// For a newly created list the draft kept the patch unchanged. Check that
-/// relationship before using its original positions as evidence.
-pub(super) fn candidates(
-    path: &str,
-    masks: &[String],
-    live: &[Value],
-    old: &[Value],
-    patch: &[Value],
-) -> Option<(bool, bool)> {
-    if masks.is_empty() {
-        return None;
-    }
-    let hidden = |i: usize, v: &Value| {
-        v == "REDACTED" && masks.iter().any(|m| matches_key(m, &format!("{path}.{i}")))
-    };
-    if !patch
-        .iter()
-        .enumerate()
-        .any(|(i, v)| marker(&format!("{path}.{i}"), v, masks))
-    {
-        return None;
-    }
-    let mut reduced = Value::Null;
-    super::released_merge(&mut reduced, &Value::Array(patch.to_vec()));
-    if reduced.as_array()?.as_slice() != old {
-        return None;
-    }
-    let aligns = |i: usize, v: &Value, t: &Value| agrees(&format!("{path}.{i}"), v, t, masks);
-    let draft = patch.len() == live.len()
-        && patch
-            .iter()
-            .enumerate()
-            .all(|(i, v)| aligns(i, v, &live[i]));
-    let visible = patch
-        .iter()
-        .enumerate()
-        .map(|(i, v)| (!hidden(i, v)).then_some(v));
-    Some((released(visible, live, aligns), draft))
 }
 
 fn primitive(v: &Value) -> bool {
     !v.is_array() && !v.is_object()
 }
 
-// Track the shortest and longest live prefix the patch could have produced.
+// Track the live prefixes the patch could have produced.
 // A hidden element adds one entry or repeats a primitive already present.
 // The first visible occurrence of a primitive must be at its unique position.
-fn released<'v>(
+pub(super) fn union<'v, K: Eq + std::hash::Hash>(
     patch: impl Iterator<Item = Option<&'v Value>>,
-    live: &[Value],
+    live: &'v [Value],
     aligns: impl Fn(usize, &Value, &Value) -> bool,
+    key: impl Fn(&'v Value) -> Option<K>,
 ) -> bool {
     let mut positions = HashMap::new();
     for (i, v) in live.iter().enumerate() {
-        if primitive(v) && positions.insert(v, i).is_some() {
+        if let Some(k) = key(v)
+            && positions.insert(k, i).is_some()
+        {
             return false;
         }
     }
     let first = live.iter().position(primitive).unwrap_or(live.len());
-    let (mut lo, mut hi) = (0, 0);
+    let mut ranges = vec![(0, 0)];
+    let mut next: Vec<(usize, usize)> = Vec::new();
     for (source, entry) in patch.enumerate() {
+        next.clear();
+        // Each range is a set of reachable prefix lengths. Keep gaps when
+        // matching a visible composite has ruled out an interior position.
+        let mut keep = |lo: usize, hi: usize| {
+            if lo > hi {
+                return;
+            }
+            if let Some((_, end)) = next.last_mut()
+                && lo <= *end + 1
+            {
+                *end = (*end).max(hi);
+            } else {
+                next.push((lo, hi));
+            }
+        };
         match entry {
             None => {
-                if lo <= first {
-                    lo += 1;
+                for &(lo, hi) in &ranges {
+                    keep(lo + usize::from(lo <= first), (hi + 1).min(live.len()));
                 }
-                hi = (hi + 1).min(live.len());
             }
             Some(v) if primitive(v) => {
-                let Some(&i) = positions.get(v) else {
+                let Some(&i) = positions.get(&key(v).expect("primitive")) else {
                     return false;
                 };
-                if i > hi {
-                    return false;
+                for &(lo, hi) in &ranges {
+                    if i < hi || (i == hi && live[i] == *v) {
+                        keep(lo.max(i + 1), hi.max(i + 1));
+                    }
                 }
-                lo = lo.max(i + 1);
-                hi = hi.max(i + 1);
             }
             Some(v) => {
-                // Objects and arrays never collapse. Do not guess between
-                // disjoint placements of equal composites.
-                let mut matches =
-                    (lo..=hi).filter(|&i| live.get(i).is_some_and(|t| aligns(source, v, t)));
-                let Some(start) = matches.next() else {
-                    return false;
-                };
-                let mut end = start;
-                for i in matches {
-                    if i != end + 1 {
-                        return false;
+                for &(lo, hi) in &ranges {
+                    for i in lo..=hi {
+                        if live.get(i).is_some_and(|t| aligns(source, v, t)) {
+                            keep(i + 1, i + 1);
+                        }
                     }
-                    end = i;
                 }
-                lo = start + 1;
-                hi = end + 1;
             }
         }
-        if lo > hi {
+        if next.is_empty() {
             return false;
         }
+        std::mem::swap(&mut ranges, &mut next);
     }
-    hi == live.len()
+    ranges.last().is_some_and(|&(_, hi)| hi == live.len())
 }
 
 #[cfg(test)]
@@ -207,6 +167,22 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::collections::HashSet;
+
+    fn candidates(
+        path: &str,
+        masks: &[String],
+        live: &[Value],
+        old: &[Value],
+        patch: &[Value],
+    ) -> Option<(bool, bool)> {
+        let mut replay = Value::Null;
+        super::super::released_merge(&mut replay, &Value::Array(patch.to_vec()));
+        assert_eq!(replay.as_array().unwrap(), old);
+        let mut s = super::super::origins::Series::default();
+        s.extend(crate::Verb::Merge, false, patch);
+        s.hidden(path, masks)
+            .then(|| s.candidates(path, masks, live))
+    }
 
     #[test]
     fn a_literal_label_is_only_hidden_at_the_recorded_path() {
@@ -293,7 +269,12 @@ mod tests {
             for (input, valid) in possible {
                 for output in &outputs {
                     assert_eq!(
-                        released(input.iter().map(Option::as_ref), output, |_, a, b| a == b),
+                        union(
+                            input.iter().map(Option::as_ref),
+                            output,
+                            |_, a, b| a == b,
+                            |v| primitive(v).then_some(v)
+                        ),
                         valid.contains(output),
                         "{input:?} -> {output:?}"
                     );

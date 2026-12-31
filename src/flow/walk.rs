@@ -419,7 +419,7 @@ impl Flow {
                         ctx.check()?;
                         m.current.clone_from(&ctx.id);
                         let table = m.branch_results.take();
-                        parent.guard_legacy(&legacy_merges);
+                        parent.guard_pending_merges(&legacy_merges);
                         parent.clear_caught(key)?;
                         inner.placement = Some(ctx.id.clone());
                         if let Err(error) =

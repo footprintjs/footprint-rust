@@ -2,6 +2,7 @@
 //! the frame is evidence about the writer, never the source of a public edit.
 use super::Frame;
 mod masked;
+mod origins;
 use crate::{
     Bundle, Error, Result, Run, State, Verb,
     scope::{Pending, merge_fields},
@@ -16,7 +17,7 @@ pub(super) fn restore(frames: &mut VecDeque<Frame>, masks: &[String]) -> Result<
     };
     plan.frames(frames)?;
     let guards = if plan.writer == Some(Writer::Draft) {
-        Vec::new()
+        std::mem::take(&mut plan.draft_guards)
     } else {
         std::mem::take(&mut plan.guards)
     };
@@ -52,6 +53,7 @@ struct Plan<'a> {
     writer: Option<Writer>,
     masks: &'a [String],
     guards: Vec<String>,
+    draft_guards: Vec<String>,
     deferred: Vec<(&'a mut Vec<String>, Vec<String>)>,
     edits: Vec<(&'a mut Bundle, Edits)>,
 }
@@ -69,7 +71,7 @@ impl<'a> Plan<'a> {
         saved: Option<&Value>,
         old: Option<&Value>,
         new: Option<&Value>,
-        tails: &std::collections::HashMap<String, usize>,
+        origins: &origins::Origins<'_>,
     ) -> Result<()> {
         if old == new {
             return Ok(());
@@ -82,21 +84,14 @@ impl<'a> Plan<'a> {
                         live.get(key),
                         a.get(key),
                         b.get(key),
-                        tails,
+                        origins,
                     )?;
                 }
                 return Ok(());
             }
             (Some(Value::Array(live)), Some(Value::Array(a)), Some(Value::Array(b))) => {
-                let n = tails.get(path).copied().unwrap_or(0);
-                if let (Some(x), Some(y), Some(z)) = (
-                    live.len().checked_sub(n),
-                    a.len().checked_sub(n),
-                    b.len().checked_sub(n),
-                ) && a[y..] == b[z..]
-                    && let Some((release, draft)) =
-                        masked::candidates(path, self.masks, &live[..x], &a[..y], &b[..z])
-                {
+                if let Some(series) = origins.get(path) {
+                    let (release, draft) = series.candidates(path, self.masks, live);
                     return self.select(release, draft);
                 }
                 if live.len() != a.len() && live.len() != b.len() {
@@ -108,7 +103,7 @@ impl<'a> Plan<'a> {
                         live.get(i),
                         a.get(i),
                         b.get(i),
-                        tails,
+                        origins,
                     )?;
                 }
                 return Ok(());
@@ -159,13 +154,10 @@ impl<'a> Plan<'a> {
             return Ok(());
         }
         let draft = record.replay()?;
-        let tails = if self.masks.is_empty() {
-            Default::default()
-        } else {
-            masked::trailing(record)
-        };
+        let origins = origins::Origins::read(record, self.masks);
+        let mut replacements = Vec::new();
         let mut old = Value::Object(record.initial_state.clone());
-        for bundle in &mut record.commit_log {
+        for (index, bundle) in record.commit_log.iter().enumerate() {
             let mut edits = Vec::new();
             bundle.replay_into(&mut old, |index, target, patch| {
                 if let Some(value) = difference(target, patch) {
@@ -173,7 +165,7 @@ impl<'a> Plan<'a> {
                 }
             })?;
             if !edits.is_empty() {
-                self.edits.push((bundle, edits));
+                replacements.push((index, edits));
             }
         }
         // Check only keys whose visible replay changed. Hidden or unrecorded
@@ -182,15 +174,22 @@ impl<'a> Plan<'a> {
             if !self.masks.is_empty()
                 && let (Some(a), Some(t)) = (old.get(&key), run.state.get(&key))
             {
-                masked::remember(&key, a, t, &mut self.guards);
+                masked::remember(&key, a, t, &origins, &mut self.guards);
+                masked::remember(&key, &value, t, &origins, &mut self.draft_guards);
             }
             self.observe(
                 &key,
                 run.state.get(&key),
                 old.get(&key),
                 Some(&value),
-                &tails,
+                &origins,
             )?;
+        }
+        let mut replacements = replacements.into_iter().peekable();
+        for (index, bundle) in record.commit_log.iter_mut().enumerate() {
+            if replacements.peek().is_some_and(|(i, _)| index == *i) {
+                self.edits.push((bundle, replacements.next().unwrap().1));
+            }
         }
         Ok(())
     }
@@ -348,6 +347,41 @@ mod tests {
                 .unwrap()
                 .contains("not-in-the-log")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn unmarked_draft_restores_its_own_moved_guard() -> Result<()> {
+        // The unmarked draft kept a different number of primitive entries.
+        // Exercise the private planner directly with that writer's live state.
+        let cp = crate::Checkpoint::load(include_bytes!(
+            "../../tests/checkpoint_fixtures/number.save"
+        ))?;
+        let mut frames = std::sync::Arc::unwrap_or_clone(cp.frames);
+        frames[0]
+            .run
+            .state
+            .insert("list".into(), json!([1, "private", "a"]));
+        let guards = restore(&mut frames, &["list.2".into()])?;
+        assert!(guards.contains(&"list.1".to_string()));
+        assert_eq!(
+            frames[0].run.record.replay()?["list"],
+            json!([1, "REDACTED", "a"])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_visible_contradiction_remains_an_error_for_both_writers() -> Result<()> {
+        let cp = crate::Checkpoint::load(include_bytes!(
+            "../../tests/checkpoint_fixtures/number.save"
+        ))?;
+        let mut frames = std::sync::Arc::unwrap_or_clone(cp.frames);
+        frames[0]
+            .run
+            .state
+            .insert("list".into(), json!([1, 1.0, "private", "changed"]));
+        assert!(restore(&mut frames, &["list.2".into()]).is_err());
         Ok(())
     }
 

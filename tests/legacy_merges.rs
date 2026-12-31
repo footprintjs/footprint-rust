@@ -221,3 +221,25 @@ fn both_encodings_resume_after_mixed_edits_and_another_pause() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_hidden_list_element_cannot_block_or_leak_on_restore() -> Result<()> {
+    let flow = Flow::new()
+        .stage("list", |s| s.merge("list", json!(["a", "private", "a"])))
+        .pausable("wait", |_| Ok(Some(json!("yes"))), |_, _| Ok(()));
+    let run = flow
+        .resume_saved(
+            include_bytes!("checkpoint_fixtures/hidden-list.json"),
+            json!(true),
+            Options::default().redact("list.1"),
+        )?
+        .complete()?;
+    assert_eq!(run.state["list"], json!(["a", "private"]));
+    assert_eq!(run.record.replay()?["list"], json!(["a", "REDACTED"]));
+    assert!(
+        !serde_json::to_string(&run.record)
+            .unwrap()
+            .contains("private")
+    );
+    Ok(())
+}

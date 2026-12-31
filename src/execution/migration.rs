@@ -50,7 +50,7 @@ fn conflict() -> Error {
 
 impl<'a> Plan<'a> {
     // An unrelated sibling may be masked in the record and present in the
-    // private frame. Compare only the fields on which the two readers disagree.
+    // private frame. Compare only fields and positions where replay differs.
     fn observe(
         &mut self,
         saved: Option<&Value>,
@@ -60,13 +60,23 @@ impl<'a> Plan<'a> {
         if old == new {
             return Ok(());
         }
-        if let (Some(Value::Object(live)), Some(Value::Object(a)), Some(Value::Object(b))) =
-            (saved, old, new)
-        {
-            for key in a.keys().chain(b.keys().filter(|k| !a.contains_key(*k))) {
-                self.observe(live.get(key), a.get(key), b.get(key))?;
+        match (saved, old, new) {
+            (Some(Value::Object(live)), Some(Value::Object(a)), Some(Value::Object(b))) => {
+                for key in a.keys().chain(b.keys().filter(|k| !a.contains_key(*k))) {
+                    self.observe(live.get(key), a.get(key), b.get(key))?;
+                }
+                return Ok(());
             }
-            return Ok(());
+            (Some(Value::Array(live)), Some(Value::Array(a)), Some(Value::Array(b))) => {
+                if live.len() != a.len() && live.len() != b.len() {
+                    return Err(conflict());
+                }
+                for i in 0..a.len().max(b.len()) {
+                    self.observe(live.get(i), a.get(i), b.get(i))?;
+                }
+                return Ok(());
+            }
+            _ => {}
         }
         let writer = if saved == old {
             Writer::Release

@@ -243,3 +243,71 @@ fn a_hidden_list_element_cannot_block_or_leak_on_restore() -> Result<()> {
     );
     Ok(())
 }
+
+// These three inputs were written by the original v0.2.0 package. The
+// mask applies to the patch, before duplicate primitives disappear.
+#[test]
+fn hidden_position_moves_when_an_earlier_duplicate_disappears() -> Result<()> {
+    let flow = Flow::new()
+        .stage("list", |s| s.merge("list", json!(["a", "a", "private"])))
+        .pausable("wait", |_| Ok(Some(json!("yes"))), |_, _| Ok(()));
+    let run = flow
+        .resume_saved(
+            include_bytes!("checkpoint_fixtures/shifted.json"),
+            json!(true),
+            Options::default().redact("list.2"),
+        )?
+        .complete()?;
+    assert_eq!(run.state["list"], json!(["a", "private"]));
+    assert_eq!(run.record.replay()?["list"], json!(["a", "REDACTED"]));
+    assert!(
+        !serde_json::to_string(&run.record)
+            .unwrap()
+            .contains("private")
+    );
+    Ok(())
+}
+
+#[test]
+fn parent_merge_keeps_its_original_mask_across_two_child_waits() -> Result<()> {
+    for (bytes, mask, live, visible) in [
+        (
+            include_bytes!("checkpoint_fixtures/shift-pending.json").as_slice(),
+            "list.2",
+            json!(["a", "private"]),
+            json!(["a", "REDACTED"]),
+        ),
+        (
+            include_bytes!("checkpoint_fixtures/wild-pending.json").as_slice(),
+            "*.2",
+            json!(["a", "private", "b"]),
+            json!(["a", "REDACTED", "b"]),
+        ),
+    ] {
+        let options = Options::default().redact(mask);
+        let child = Flow::new()
+            .pausable("wait", |_| Ok(Some(json!("yes"))), |_, _| Ok(()))
+            .pausable("again", |_| Ok(Some(json!("more"))), |_, _| Ok(()));
+        let flow = Flow::new().subflow_with(
+            "child",
+            child,
+            Mapping::default().input(|_| panic!("mapper ran twice")),
+        );
+        let Outcome::Paused(second) = flow.resume_saved(bytes, json!(true), options.clone())?
+        else {
+            panic!("missing child question")
+        };
+        assert_eq!(second.pause_data, json!("more"));
+        let run = flow
+            .resume_saved(&second.save()?, json!(true), options)?
+            .complete()?;
+        assert_eq!(run.state["list"], live);
+        assert_eq!(run.record.replay()?["list"], visible);
+        assert!(
+            !serde_json::to_string(&run.record)
+                .unwrap()
+                .contains("private")
+        );
+    }
+    Ok(())
+}

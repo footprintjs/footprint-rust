@@ -1,6 +1,7 @@
 //! Recover the record a released writer actually showed. The last value in
 //! the frame is evidence about the writer, never the source of a public edit.
 use super::Frame;
+mod masked;
 use crate::{
     Bundle, Error, Result, Run, State, Verb,
     scope::{Pending, merge_fields},
@@ -8,8 +9,11 @@ use crate::{
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
 
-pub(super) fn restore(frames: &mut VecDeque<Frame>) -> Result<()> {
-    let mut plan = Plan::default();
+pub(super) fn restore(frames: &mut VecDeque<Frame>, masks: &[String]) -> Result<()> {
+    let mut plan = Plan {
+        masks,
+        ..Plan::default()
+    };
     plan.frames(frames)?;
     plan.apply()
 }
@@ -20,11 +24,10 @@ impl Plan<'_> {
         // erased every distinguishing value, prefer the released 0.2.0 history.
         if self.writer != Some(Writer::Draft) {
             for (bundle, edits) in self.edits {
-                for (index, value) in edits {
-                    let row = &mut bundle.trace[index];
-                    move_patch(&mut bundle.updates, &mut bundle.overwrite, &row.path, value)?;
-                    row.verb = Verb::Set;
-                }
+                replace(bundle, edits)?;
+            }
+            for (keys, original) in self.deferred {
+                *keys = original;
             }
         }
         Ok(())
@@ -41,6 +44,8 @@ type Edits = Vec<(usize, Value)>;
 #[derive(Default)]
 struct Plan<'a> {
     writer: Option<Writer>,
+    masks: &'a [String],
+    deferred: Vec<(&'a mut Vec<String>, Vec<String>)>,
     edits: Vec<(&'a mut Bundle, Edits)>,
 }
 
@@ -53,6 +58,7 @@ impl<'a> Plan<'a> {
     // private frame. Compare only fields and positions where replay differs.
     fn observe(
         &mut self,
+        path: &str,
         saved: Option<&Value>,
         old: Option<&Value>,
         new: Option<&Value>,
@@ -63,27 +69,38 @@ impl<'a> Plan<'a> {
         match (saved, old, new) {
             (Some(Value::Object(live)), Some(Value::Object(a)), Some(Value::Object(b))) => {
                 for key in a.keys().chain(b.keys().filter(|k| !a.contains_key(*k))) {
-                    self.observe(live.get(key), a.get(key), b.get(key))?;
+                    self.observe(
+                        &format!("{path}.{key}"),
+                        live.get(key),
+                        a.get(key),
+                        b.get(key),
+                    )?;
                 }
                 return Ok(());
             }
             (Some(Value::Array(live)), Some(Value::Array(a)), Some(Value::Array(b))) => {
+                if let Some((release, draft)) = masked::candidates(path, self.masks, live, a, b) {
+                    return self.select(release, draft);
+                }
                 if live.len() != a.len() && live.len() != b.len() {
                     return Err(conflict());
                 }
                 for i in 0..a.len().max(b.len()) {
-                    self.observe(live.get(i), a.get(i), b.get(i))?;
+                    self.observe(&format!("{path}.{i}"), live.get(i), a.get(i), b.get(i))?;
                 }
                 return Ok(());
             }
             _ => {}
         }
-        let writer = if saved == old {
-            Writer::Release
-        } else if saved == new {
-            Writer::Draft
-        } else {
-            return Err(conflict());
+        self.select(saved == old, saved == new)
+    }
+
+    fn select(&mut self, release: bool, draft: bool) -> Result<()> {
+        let writer = match (release, draft) {
+            (true, true) => return Ok(()),
+            (true, false) => Writer::Release,
+            (false, true) => Writer::Draft,
+            (false, false) => return Err(conflict()),
         };
         if self.writer.replace(writer).is_some_and(|w| w != writer) {
             return Err(conflict());
@@ -94,7 +111,11 @@ impl<'a> Plan<'a> {
     fn frames(&mut self, frames: &'a mut VecDeque<Frame>) -> Result<()> {
         for f in frames {
             if let Some(placement) = &mut f.placement {
-                self.pending(&f.run.state, &mut placement.pending)?;
+                self.pending(
+                    &f.run.state,
+                    &mut placement.pending,
+                    &mut placement.legacy_merges,
+                )?;
             }
             self.run(&mut f.run)?;
             if let Some(batch) = &mut f.items {
@@ -130,15 +151,22 @@ impl<'a> Plan<'a> {
         // Check only keys whose visible replay changed. Hidden or unrecorded
         // state is never copied into a replacement payload.
         for (key, value) in draft {
-            self.observe(run.state.get(&key), old.get(&key), Some(&value))?;
+            self.observe(&key, run.state.get(&key), old.get(&key), Some(&value))?;
         }
         Ok(())
     }
 
-    fn pending(&mut self, base: &State, pending: &'a mut Pending) -> Result<()> {
-        let mut edits = Vec::new();
+    fn pending(
+        &mut self,
+        base: &State,
+        pending: &'a mut Pending,
+        keys: &'a mut Vec<String>,
+    ) -> Result<()> {
+        // A mapper's private edits have not gone through recording or masking.
+        // They can identify the writer but must never become a public payload.
+        let mut original = Vec::new();
         if let Some(bundle) = &pending.bundle {
-            for (i, row) in bundle.trace.iter().enumerate() {
+            for row in &bundle.trace {
                 if row.verb != Verb::Merge || bundle.redacted_paths.contains(&row.path) {
                     continue;
                 }
@@ -148,24 +176,51 @@ impl<'a> Plan<'a> {
                 merge_fields(&mut new, patch);
                 released_merge(&mut old, patch);
                 let saved = pending.saved_edit(&row.path);
-                if saved != Some(&old) && saved != Some(&new) {
-                    return Err(conflict());
-                }
-                if old != new {
-                    self.observe(saved, Some(&old), Some(&new))?;
-                    edits.push((i, old));
-                }
+                self.select(saved == Some(&old), saved == Some(&new))?;
+                original.push(row.path.clone());
             }
         }
-        if !edits.is_empty() {
-            self.edits
-                .push((pending.bundle.as_mut().ok_or_else(conflict)?, edits));
+        if !original.is_empty() {
+            self.deferred.push((keys, original));
         }
         for (_, child) in &mut pending.children {
             self.run(child)?;
         }
         Ok(())
     }
+}
+
+// Only now has Scope::finish masked the original patch, before duplicate
+// removal. Start from the recorded base, never from the private live state.
+pub(crate) fn finish_legacy_merges(
+    record: &crate::Record,
+    pending: &mut Pending,
+    keys: &[String],
+) -> Result<()> {
+    let Some(bundle) = pending.bundle.as_mut() else {
+        return Ok(());
+    };
+    let mut edits = Vec::new();
+    let mut root = Value::Object(record.replay()?);
+    bundle.replay_into(&mut root, |index, target, patch| {
+        if keys.contains(&bundle.trace[index].path) {
+            if let Some(value) = difference(target, patch) {
+                edits.push((index, value));
+            }
+        } else {
+            merge_fields(target, patch);
+        }
+    })?;
+    replace(bundle, edits)
+}
+
+fn replace(bundle: &mut Bundle, edits: Edits) -> Result<()> {
+    for (index, value) in edits {
+        let row = &mut bundle.trace[index];
+        move_patch(&mut bundle.updates, &mut bundle.overwrite, &row.path, value)?;
+        row.verb = Verb::Set;
+    }
+    Ok(())
 }
 
 // Compare both rules at this exact position, even if a later write
@@ -270,7 +325,7 @@ mod tests {
             .unwrap()
             .state
             .insert("list".into(), json!({"0":0,"1":1,"key":4}));
-        assert!(restore(&mut frames).is_err());
+        assert!(restore(&mut frames, &[]).is_err());
         saved.settings["mergeRules"] = json!(99);
         saved.integrity = saved.checksum()?.to_string();
         assert!(saved.verify().is_err());

@@ -1087,12 +1087,14 @@ impl Flow {
                         };
                         let mut inner = Run::default();
                         let mut child_context = m.root.child(&ctx.id);
+                        let mut legacy_merges = Vec::new();
                         let inputs = if let Some(saved) = placement.take() {
                             if !flow.matches_checkpoint_shape(&saved.shape) {
                                 return Err(Error("child implementation changed".into()));
                             }
                             parent.reads = saved.reads;
                             parent.read_attempts = saved.attempts;
+                            legacy_merges = saved.legacy_merges;
                             parent.pending = saved.pending.restored();
                             saved.seed
                         } else {
@@ -1162,6 +1164,7 @@ impl Flow {
                                 reads: parent.reads,
                                 attempts: parent.read_attempts,
                                 pending: parent.pending,
+                                legacy_merges,
                                 shape: flow.checkpoint_shape(),
                             };
                             m.capture(pc, run, ctx.id.clone());
@@ -1186,7 +1189,14 @@ impl Flow {
                             return Err(error);
                         }
                         ctx.refusal.check()?;
-                        let pending = parent.finish();
+                        let mut pending = parent.finish();
+                        if !legacy_merges.is_empty() {
+                            crate::execution::finish_legacy_merges(
+                                &run.record,
+                                &mut pending,
+                                &legacy_merges,
+                            )?;
+                        }
                         if ctx.options.capture.handoffs && !ctx.options.observers.is_empty() {
                             ctx.emit(crate::EventKind::Handoff,json!({"direction":"out","child":ctx.id,"mapping":mapping.describe(),"writes":pending.bundle.as_ref().map(|b|b.trace.iter().map(|t|&t.path).collect::<Vec<_>>())}))
                         }

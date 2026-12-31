@@ -1,5 +1,6 @@
 mod checksum;
 mod migration;
+pub(crate) use migration::finish_legacy_merges;
 mod placements;
 use crate::{Context, Error, Flow, Journal, Options, Result, Run, Scope, State, check_name};
 use placements::{Placements, placements};
@@ -40,6 +41,9 @@ pub(crate) struct Placement {
     pub reads: Vec<String>,
     pub attempts: Vec<String>,
     pub pending: crate::scope::Pending,
+    // Old parent edits can outlive more than one pause of the same child.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy_merges: Vec<String>,
     pub shape: Value,
 }
 
@@ -554,7 +558,7 @@ pub(crate) fn drive_with(
             machine.visits = p.visit_counts;
             machine.frames = Arc::unwrap_or_clone(p.frames);
             if p.settings.get("mergeRules").is_none() {
-                migration::restore(&mut machine.frames)?;
+                migration::restore(&mut machine.frames, &machine.root.hidden())?;
             }
             machine.answer = Some(crate::questions::Answered {
                 question: p.pause_data,

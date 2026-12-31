@@ -8,7 +8,7 @@ Add the Git dependency to Cargo.toml to use this release.
 
 ```toml
 [dependencies]
-footprint-rs = { git = "https://github.com/footprintjs/footprint-rust", tag = "v0.2.0" }
+footprint-rs = { git = "https://github.com/footprintjs/footprint-rust", tag = "v0.3.0" }
 ```
 
 Registry publication is disabled.
@@ -639,6 +639,11 @@ stage ID and read keys. Compatible merges keep their patches. A later
 overwrite cannot erase the earlier result from replay. An old operation that
 produced no recorded change remains absent. Edits made after resume use the
 current rules.
+
+When restoring a pending parent edit, the engine masks the original patch
+before it removes duplicates. A hidden item can change position in the live
+list. The record retains the earlier masked result. Checkpoints still contain
+private application state. Keep them in trusted storage.
 
 The unpublished array-merge draft wrote no version marker either. The engine
 uses the saved values to identify those rules when possible. If both versions

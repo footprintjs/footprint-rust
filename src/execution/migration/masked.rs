@@ -5,6 +5,99 @@ use crate::inspect::matches_key;
 use serde_json::Value;
 use std::collections::HashMap;
 
+// Keep the mask anchored to the source position, even when the entire
+// object moves. An unmasked sibling must still agree exactly.
+fn marker(path: &str, v: &Value, masks: &[String]) -> bool {
+    match v {
+        Value::Array(a) => a
+            .iter()
+            .enumerate()
+            .any(|(i, v)| marker(&format!("{path}.{i}"), v, masks)),
+        Value::Object(o) => o
+            .iter()
+            .any(|(k, v)| marker(&format!("{path}.{k}"), v, masks)),
+        _ => v == "REDACTED" && masks.iter().any(|m| matches_key(m, path)),
+    }
+}
+
+fn agrees(path: &str, public: &Value, private: &Value, masks: &[String]) -> bool {
+    if public == private {
+        return true;
+    }
+    match (public, private) {
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(k, v)| {
+                    b.get(k)
+                        .is_some_and(|t| agrees(&format!("{path}.{k}"), v, t, masks))
+                })
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .enumerate()
+                    .all(|(i, (v, t))| agrees(&format!("{path}.{i}"), v, t, masks))
+        }
+        _ => public == "REDACTED" && masks.iter().any(|m| matches_key(m, path)),
+    }
+}
+
+// A resumed stage may later read the private list in full. Protect shifted
+// positions on those reads and later writes too. If masked entries collapsed
+// into a single public marker, keep the uncertain positions private.
+pub(super) fn remember(path: &str, public: &Value, live: &Value, guards: &mut Vec<String>) {
+    if public == live {
+        return;
+    }
+    match (public, live) {
+        (Value::Object(a), Value::Object(b)) => {
+            for (k, v) in a {
+                if let Some(t) = b.get(k) {
+                    remember(&format!("{path}.{k}"), v, t, guards);
+                }
+            }
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            let uncertain = a.len() != b.len() && a.iter().any(|v| v == "REDACTED");
+            for (i, t) in b.iter().enumerate() {
+                let name = format!("{path}.{i}");
+                if uncertain && a.get(i) != Some(t) {
+                    guards.push(name);
+                } else if let Some(v) = a.get(i) {
+                    remember(&name, v, t, guards)
+                }
+            }
+        }
+        _ if public == "REDACTED" => guards.push(path.to_owned()),
+        _ => {}
+    }
+}
+
+/// Count only the appends since the preceding write to each path. An
+/// appended duplicate is never an input to an earlier merge.
+pub(super) fn trailing(record: &crate::Record) -> HashMap<String, usize> {
+    let mut tails = HashMap::new();
+    for bundle in &record.commit_log {
+        for row in &bundle.trace {
+            let key = row.path.replace('\u{1f}', ".");
+            if row.verb != crate::Verb::Append {
+                tails.remove(&key);
+                continue;
+            }
+            let mut parts = row.path.split('\u{1f}');
+            let value = bundle.overwrite.get(parts.next().unwrap());
+            if let Some(a) = parts
+                .fold(value, |v, k| v.and_then(|x| x.get(k)))
+                .and_then(Value::as_array)
+            {
+                *tails.entry(key).or_default() += a.len();
+            }
+        }
+    }
+    tails
+}
+
 /// For a newly created list the draft kept the patch unchanged. Check that
 /// relationship before using its original positions as evidence.
 pub(super) fn candidates(
@@ -20,7 +113,11 @@ pub(super) fn candidates(
     let hidden = |i: usize, v: &Value| {
         v == "REDACTED" && masks.iter().any(|m| matches_key(m, &format!("{path}.{i}")))
     };
-    if !patch.iter().enumerate().any(|(i, v)| hidden(i, v)) {
+    if !patch
+        .iter()
+        .enumerate()
+        .any(|(i, v)| marker(&format!("{path}.{i}"), v, masks))
+    {
         return None;
     }
     let mut reduced = Value::Null;
@@ -28,16 +125,17 @@ pub(super) fn candidates(
     if reduced.as_array()?.as_slice() != old {
         return None;
     }
+    let aligns = |i: usize, v: &Value, t: &Value| agrees(&format!("{path}.{i}"), v, t, masks);
     let draft = patch.len() == live.len()
         && patch
             .iter()
             .enumerate()
-            .all(|(i, v)| hidden(i, v) || v == &live[i]);
+            .all(|(i, v)| aligns(i, v, &live[i]));
     let visible = patch
         .iter()
         .enumerate()
         .map(|(i, v)| (!hidden(i, v)).then_some(v));
-    Some((released(visible, live), draft))
+    Some((released(visible, live, aligns), draft))
 }
 
 fn primitive(v: &Value) -> bool {
@@ -47,7 +145,11 @@ fn primitive(v: &Value) -> bool {
 // Track the shortest and longest live prefix the patch could have produced.
 // A hidden element adds one entry or repeats a primitive already present.
 // The first visible occurrence of a primitive must be at its unique position.
-fn released<'v>(patch: impl Iterator<Item = Option<&'v Value>>, live: &[Value]) -> bool {
+fn released<'v>(
+    patch: impl Iterator<Item = Option<&'v Value>>,
+    live: &[Value],
+    aligns: impl Fn(usize, &Value, &Value) -> bool,
+) -> bool {
     let mut positions = HashMap::new();
     for (i, v) in live.iter().enumerate() {
         if primitive(v) && positions.insert(v, i).is_some() {
@@ -56,7 +158,7 @@ fn released<'v>(patch: impl Iterator<Item = Option<&'v Value>>, live: &[Value]) 
     }
     let first = live.iter().position(primitive).unwrap_or(live.len());
     let (mut lo, mut hi) = (0, 0);
-    for entry in patch {
+    for (source, entry) in patch.enumerate() {
         match entry {
             None => {
                 if lo <= first {
@@ -77,7 +179,8 @@ fn released<'v>(patch: impl Iterator<Item = Option<&'v Value>>, live: &[Value]) 
             Some(v) => {
                 // Objects and arrays never collapse. Do not guess between
                 // disjoint placements of equal composites.
-                let mut matches = (lo..=hi).filter(|&i| live.get(i) == Some(v));
+                let mut matches =
+                    (lo..=hi).filter(|&i| live.get(i).is_some_and(|t| aligns(source, v, t)));
                 let Some(start) = matches.next() else {
                     return false;
                 };
@@ -135,6 +238,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_hidden_child_does_not_hide_a_contradiction_in_its_sibling() {
+        let public = json!({"safe":1,"password":"REDACTED"});
+        for (safe, valid) in [(1, true), (2, false)] {
+            let private = json!({"safe":safe,"password":"private"});
+            let votes = candidates(
+                "list",
+                &["list.2.password".into()],
+                &[json!("a"), private],
+                &[json!("a"), public.clone()],
+                &[json!("a"), json!("a"), public.clone()],
+            );
+            assert_eq!(votes, Some((valid, false)));
+        }
+    }
+
     // Exhaustively compare the prefix algorithm with independent enumeration
     // of each hidden input over a small alphabet of primitive values.
     #[test]
@@ -174,7 +293,7 @@ mod tests {
             for (input, valid) in possible {
                 for output in &outputs {
                     assert_eq!(
-                        released(input.iter().map(Option::as_ref), output),
+                        released(input.iter().map(Option::as_ref), output, |_, a, b| a == b),
                         valid.contains(output),
                         "{input:?} -> {output:?}"
                     );

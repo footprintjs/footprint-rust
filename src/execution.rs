@@ -452,7 +452,9 @@ pub(crate) fn drive_with(
             machine.visits = p.visit_counts;
             machine.frames = Arc::unwrap_or_clone(p.frames);
             if p.settings.get("mergeRules").is_none() {
-                migration::restore(&mut machine.frames, &machine.root.hidden())?;
+                for key in migration::restore(&mut machine.frames, &machine.root.hidden())? {
+                    machine.root.hide(&key);
+                }
             }
             machine.answer = Some(crate::questions::Answered {
                 question: p.pause_data,

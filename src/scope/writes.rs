@@ -20,6 +20,7 @@ impl Scope<'_> {
     pub fn merge(&mut self, key: &str, patch: Value) -> Result<()> {
         let mut value = self.lookup(key).cloned().unwrap_or(Value::Null);
         merge_fields(&mut value, &patch);
+        self.guard_merge(key, self.lookup(key), &patch, &value, false);
         self.write(key, Verb::Merge, Some(value), Some(patch))
     }
 

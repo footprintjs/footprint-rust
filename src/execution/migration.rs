@@ -9,13 +9,19 @@ use crate::{
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
 
-pub(super) fn restore(frames: &mut VecDeque<Frame>, masks: &[String]) -> Result<()> {
+pub(super) fn restore(frames: &mut VecDeque<Frame>, masks: &[String]) -> Result<Vec<String>> {
     let mut plan = Plan {
         masks,
         ..Plan::default()
     };
     plan.frames(frames)?;
-    plan.apply()
+    let guards = if plan.writer == Some(Writer::Draft) {
+        Vec::new()
+    } else {
+        std::mem::take(&mut plan.guards)
+    };
+    plan.apply()?;
+    Ok(guards)
 }
 
 impl Plan<'_> {
@@ -45,6 +51,7 @@ type Edits = Vec<(usize, Value)>;
 struct Plan<'a> {
     writer: Option<Writer>,
     masks: &'a [String],
+    guards: Vec<String>,
     deferred: Vec<(&'a mut Vec<String>, Vec<String>)>,
     edits: Vec<(&'a mut Bundle, Edits)>,
 }
@@ -62,6 +69,7 @@ impl<'a> Plan<'a> {
         saved: Option<&Value>,
         old: Option<&Value>,
         new: Option<&Value>,
+        tails: &std::collections::HashMap<String, usize>,
     ) -> Result<()> {
         if old == new {
             return Ok(());
@@ -74,19 +82,34 @@ impl<'a> Plan<'a> {
                         live.get(key),
                         a.get(key),
                         b.get(key),
+                        tails,
                     )?;
                 }
                 return Ok(());
             }
             (Some(Value::Array(live)), Some(Value::Array(a)), Some(Value::Array(b))) => {
-                if let Some((release, draft)) = masked::candidates(path, self.masks, live, a, b) {
+                let n = tails.get(path).copied().unwrap_or(0);
+                if let (Some(x), Some(y), Some(z)) = (
+                    live.len().checked_sub(n),
+                    a.len().checked_sub(n),
+                    b.len().checked_sub(n),
+                ) && a[y..] == b[z..]
+                    && let Some((release, draft)) =
+                        masked::candidates(path, self.masks, &live[..x], &a[..y], &b[..z])
+                {
                     return self.select(release, draft);
                 }
                 if live.len() != a.len() && live.len() != b.len() {
                     return Err(conflict());
                 }
                 for i in 0..a.len().max(b.len()) {
-                    self.observe(&format!("{path}.{i}"), live.get(i), a.get(i), b.get(i))?;
+                    self.observe(
+                        &format!("{path}.{i}"),
+                        live.get(i),
+                        a.get(i),
+                        b.get(i),
+                        tails,
+                    )?;
                 }
                 return Ok(());
             }
@@ -136,6 +159,11 @@ impl<'a> Plan<'a> {
             return Ok(());
         }
         let draft = record.replay()?;
+        let tails = if self.masks.is_empty() {
+            Default::default()
+        } else {
+            masked::trailing(record)
+        };
         let mut old = Value::Object(record.initial_state.clone());
         for bundle in &mut record.commit_log {
             let mut edits = Vec::new();
@@ -151,7 +179,18 @@ impl<'a> Plan<'a> {
         // Check only keys whose visible replay changed. Hidden or unrecorded
         // state is never copied into a replacement payload.
         for (key, value) in draft {
-            self.observe(&key, run.state.get(&key), old.get(&key), Some(&value))?;
+            if !self.masks.is_empty()
+                && let (Some(a), Some(t)) = (old.get(&key), run.state.get(&key))
+            {
+                masked::remember(&key, a, t, &mut self.guards);
+            }
+            self.observe(
+                &key,
+                run.state.get(&key),
+                old.get(&key),
+                Some(&value),
+                &tails,
+            )?;
         }
         Ok(())
     }

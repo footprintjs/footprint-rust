@@ -35,7 +35,7 @@ pub(crate) fn merge_fields(target: &mut Value, patch: &Value) {
 // Compare numbers by value without converting large integer keys to a float.
 // Composite JSON values describe separate occurrences, even when equal.
 #[derive(Eq, Hash, PartialEq)]
-enum Primitive<'a> {
+pub(super) enum Primitive<'a> {
     Null,
     Bool(bool),
     Integer(i128),
@@ -43,7 +43,7 @@ enum Primitive<'a> {
     Text(&'a str),
 }
 
-fn primitive(value: &Value) -> Option<Primitive<'_>> {
+pub(super) fn primitive(value: &Value) -> Option<Primitive<'_>> {
     Some(match value {
         Value::Null => Primitive::Null,
         Value::Bool(v) => Primitive::Bool(*v),

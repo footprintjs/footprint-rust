@@ -1,6 +1,7 @@
 use crate::{Attempt, Bundle, Context, Error, Result, Retry, State, Stream, Verb, check_name};
 use serde_json::{Value, json};
 mod changes;
+mod guards;
 mod merge;
 mod writes;
 use changes::Changes;
@@ -72,6 +73,7 @@ impl<'a> Scope<'a> {
         if let Some(slot) = &self.ctx.progress {
             let mut copy = Scope::new(self.base, self.parent, self.ctx.clone());
             copy.pending = self.pending.clone();
+            copy.hidden.clone_from(&self.hidden);
             let pending = copy.finalize(false);
             self.ctx
                 .publish(|| slot.lock().unwrap().pending = Some(pending))?;
@@ -144,10 +146,29 @@ impl<'a> Scope<'a> {
                 }
             }
             if !self.hidden.is_empty() {
-                for fields in [&mut b.overwrite, &mut b.updates] {
-                    for (k, v) in fields {
-                        crate::inspect::mask_field(k, v, &self.hidden);
+                let live = self.ctx.hidden();
+                for row in &b.trace {
+                    let k = &row.path;
+                    if let Some(v) = b.overwrite.get_mut(k) {
+                        // A compact tail has its own indices. Keep masks on
+                        // both the original payload and absolute positions.
+                        if row.verb == Verb::Append
+                            && let Some(base) = self.base.get(k).and_then(Value::as_array)
+                            && let Some(tail) = v.as_array_mut()
+                        {
+                            for (i, item) in tail.iter_mut().enumerate() {
+                                crate::inspect::mask_field(
+                                    &format!("{k}.{}", base.len() + i),
+                                    item,
+                                    &live,
+                                );
+                            }
+                        }
+                        crate::inspect::mask_field(k, v, &live);
                     }
+                }
+                for (k, v) in &mut b.updates {
+                    crate::inspect::mask_field(k, v, &self.hidden);
                 }
             }
         }

@@ -31,6 +31,7 @@ impl Scope<'_> {
             .ok_or_else(|| Error(format!("{key} is not an array")))?;
         let mut values = Vec::with_capacity(old.len() + tail.len());
         values.extend_from_slice(old);
+        self.guard_append(key, values.len(), &tail);
         values.extend_from_slice(&tail);
         self.write(
             key,

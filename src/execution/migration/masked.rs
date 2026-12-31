@@ -56,12 +56,12 @@ pub(super) fn remember(
     match (public, live) {
         (Value::Object(a), Value::Object(b)) => {
             for (k, v) in a {
-                if let Some(t) = b.get(k) {
-                    remember(&format!("{path}.{k}"), v, t, origins, guards);
+                if let (Some(t), Some(child)) = (b.get(k), origins.get(k)) {
+                    remember(&format!("{path}.{k}"), v, t, child, guards);
                 }
             }
         }
-        (Value::Array(a), Value::Array(b)) if origins.get(path).is_some() => {
+        (Value::Array(a), Value::Array(b)) if origins.series().is_some() => {
             for (i, t) in b.iter().enumerate() {
                 protect(&format!("{path}.{i}"), a.get(i), t, guards);
             }

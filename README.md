@@ -649,8 +649,13 @@ When restoring a pending parent edit, the engine masks the original patch
 before it removes duplicates. A hidden item can change position in the live
 list. The record retains the earlier masked result. Further writes and full
 observations protect moved positions as well as the original paths. This
-can hide additional values when a position is reused. Checkpoints still
-contain private application state. Keep them in trusted storage.
+can hide additional values when a position is reused. An older checkpoint
+made with recording off has no list history. On restore, observations then
+apply a positional mask at every index. For example, `items.2.price` becomes
+`items.*.price`. The application still sees the original values.
+
+Checkpoints contain private application state. Keep them in trusted
+storage. Upgrading cannot change records or events exported earlier.
 
 The unpublished array-merge draft wrote no version marker either. The engine
 uses the saved values to identify those rules when possible. If both versions

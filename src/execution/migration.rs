@@ -10,6 +10,27 @@ use crate::{
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
 
+// Older unrecorded frames have private state but no input positions.
+// Preserve the masked field at any index instead of guessing a position.
+pub(super) fn protect_unrecorded(ctx: &crate::Context, masks: &[String]) {
+    for mask in masks {
+        let widened = mask
+            .split('.')
+            .map(|part| {
+                if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit() || b == b'*') {
+                    "*"
+                } else {
+                    part
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(".");
+        if widened != *mask {
+            ctx.hide(&widened);
+        }
+    }
+}
+
 pub(super) fn restore(frames: &mut VecDeque<Frame>, masks: &[String]) -> Result<Vec<String>> {
     let mut plan = Plan {
         masks,
@@ -71,7 +92,7 @@ impl<'a> Plan<'a> {
         saved: Option<&Value>,
         old: Option<&Value>,
         new: Option<&Value>,
-        origins: &origins::Origins<'_>,
+        origins: Option<&origins::Origins<'_>>,
     ) -> Result<()> {
         if old == new {
             return Ok(());
@@ -84,13 +105,13 @@ impl<'a> Plan<'a> {
                         live.get(key),
                         a.get(key),
                         b.get(key),
-                        origins,
+                        origins.and_then(|o| o.get(key)),
                     )?;
                 }
                 return Ok(());
             }
             (Some(Value::Array(live)), Some(Value::Array(a)), Some(Value::Array(b))) => {
-                if let Some(series) = origins.get(path) {
+                if let Some(series) = origins.and_then(|o| o.series()) {
                     let (release, draft) = series.candidates(path, self.masks, live);
                     return self.select(release, draft);
                 }
@@ -103,7 +124,7 @@ impl<'a> Plan<'a> {
                         live.get(i),
                         a.get(i),
                         b.get(i),
-                        origins,
+                        None,
                     )?;
                 }
                 return Ok(());
@@ -150,7 +171,10 @@ impl<'a> Plan<'a> {
             self.run(child)?;
         }
         let record = &mut run.record;
-        if !record.commit_log.iter().any(|b| !b.updates.is_empty()) {
+        if !record.commit_log.iter().any(|b| {
+            !b.updates.is_empty()
+                || (!self.masks.is_empty() && b.trace.iter().any(|row| row.verb == Verb::Append))
+        }) {
             return Ok(());
         }
         let draft = record.replay()?;
@@ -171,18 +195,19 @@ impl<'a> Plan<'a> {
         // Check only keys whose visible replay changed. Hidden or unrecorded
         // state is never copied into a replacement payload.
         for (key, value) in draft {
-            if !self.masks.is_empty()
+            let source = origins.get(&key);
+            if let Some(node) = source
                 && let (Some(a), Some(t)) = (old.get(&key), run.state.get(&key))
             {
-                masked::remember(&key, a, t, &origins, &mut self.guards);
-                masked::remember(&key, &value, t, &origins, &mut self.draft_guards);
+                masked::remember(&key, a, t, node, &mut self.guards);
+                masked::remember(&key, &value, t, node, &mut self.draft_guards);
             }
             self.observe(
                 &key,
                 run.state.get(&key),
                 old.get(&key),
                 Some(&value),
-                &origins,
+                source,
             )?;
         }
         let mut replacements = replacements.into_iter().peekable();

@@ -5,16 +5,12 @@ use crate::{Record, Verb, scope::primitive};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+// Index by actual JSON segments. A literal "box.list" and a list inside
+// "box" can share a mask, but neither can erase the other's history.
 #[derive(Default)]
-pub(super) struct Origins<'a>(BTreeMap<String, Series<'a>>);
-
-#[derive(Default)]
-pub(super) struct Series<'a> {
-    // Each position is local to the set, merge or append payload that wrote it.
-    items: Vec<(usize, &'a Value)>,
-    release_end: usize,
-    draft_start: usize,
-    draft_end: usize,
+pub(super) struct Origins<'a> {
+    fields: BTreeMap<&'a str, Self>,
+    list: Option<Series<'a>>,
 }
 
 impl<'a> Origins<'a> {
@@ -24,7 +20,7 @@ impl<'a> Origins<'a> {
             return out;
         }
         for (k, v) in &record.initial_state {
-            out.write(k, Verb::Set, v);
+            out.child(k).write(Verb::Set, v);
         }
         for bundle in &record.commit_log {
             for row in &bundle.trace {
@@ -33,62 +29,80 @@ impl<'a> Origins<'a> {
                 } else {
                     &bundle.overwrite
                 };
+                let mut node = &mut out;
                 let mut parts = row.path.split('\u{1f}');
-                let mut value = source.get(parts.next().unwrap());
+                let root = parts.next().unwrap();
+                node = node.child(root);
+                let mut value = source.get(root);
                 for segment in parts {
+                    node = node.child(segment);
                     value = value.and_then(|x| x.get(segment));
                 }
-                let path = row.path.replace('\u{1f}', ".");
                 if bundle.redacted_paths.contains(&row.path) || row.verb == Verb::Delete {
-                    out.clear(&path);
+                    *node = Self::default();
                 } else if let Some(payload) = value {
-                    out.write(&path, row.verb, payload);
+                    node.write(row.verb, payload);
                 }
             }
         }
-        out.0.retain(|path, series| series.hidden(path, masks));
+        out.retain_hidden("", masks);
         out
     }
 
-    fn clear(&mut self, path: &str) {
-        self.0.remove(path);
-        let prefix = format!("{path}.");
-        while let Some((key, _)) = self.0.range(prefix.clone()..).next() {
-            if !key.starts_with(&prefix) {
-                break;
-            }
-            self.0.remove(&key.clone());
-        }
+    fn child(&mut self, key: &'a str) -> &mut Self {
+        self.fields.entry(key).or_default()
+    }
+    pub fn get(&self, key: &str) -> Option<&Self> {
+        self.fields.get(key)
+    }
+    pub fn series(&self) -> Option<&Series<'a>> {
+        self.list.as_ref()
     }
 
-    fn write(&mut self, path: &str, verb: Verb, v: &'a Value) {
+    fn retain_hidden(&mut self, path: &str, masks: &[String]) -> bool {
+        self.fields.retain(|k, v| {
+            if path.is_empty() {
+                v.retain_hidden(k, masks)
+            } else {
+                v.retain_hidden(&format!("{path}.{k}"), masks)
+            }
+        });
+        if self.list.as_ref().is_some_and(|s| !s.hidden(path, masks)) {
+            self.list = None;
+        }
+        self.list.is_some() || !self.fields.is_empty()
+    }
+
+    fn write(&mut self, verb: Verb, v: &'a Value) {
         if verb == Verb::Set {
-            self.clear(path);
+            *self = Self::default();
         }
         match v {
             Value::Array(items) => {
-                let existing = self.0.contains_key(path);
-                if !existing && verb != Verb::Set {
-                    self.clear(path);
-                }
-                self.0
-                    .entry(path.to_owned())
-                    .or_default()
+                self.fields.clear();
+                let existing = self.list.is_some();
+                self.list
+                    .get_or_insert_default()
                     .extend(verb, existing, items);
             }
             Value::Object(o) => {
-                self.0.remove(path);
+                self.list = None;
                 for (k, t) in o {
-                    self.write(&format!("{path}.{k}"), verb, t);
+                    self.child(k).write(verb, t);
                 }
             }
-            _ => self.clear(path),
+            _ => *self = Self::default(),
         }
     }
+}
 
-    pub fn get(&self, path: &str) -> Option<&Series<'a>> {
-        self.0.get(path)
-    }
+#[derive(Default)]
+pub(super) struct Series<'a> {
+    // Each position is local to the set, merge or append payload that wrote it.
+    items: Vec<(usize, &'a Value)>,
+    release_end: usize,
+    draft_start: usize,
+    draft_end: usize,
 }
 
 impl<'a> Series<'a> {
@@ -215,20 +229,20 @@ mod tests {
         let mut origins = Origins::default();
         let old = json!(["a", "REDACTED"]);
         let next = json!(["REDACTED", "a"]);
-        origins.write("box.list", Verb::Merge, &old);
+        origins.child("box").child("list").write(Verb::Merge, &old);
         assert!(
             origins
-                .get("box.list")
+                .get("box")
+                .unwrap()
+                .get("list")
+                .unwrap()
+                .series()
                 .unwrap()
                 .hidden("box.list", &["list.1".into()])
         );
-        origins.write("box", Verb::Set, &json!(null));
-        origins.write("box.list", Verb::Set, &next);
-        assert!(
-            !origins
-                .get("box.list")
-                .unwrap()
-                .hidden("box.list", &["list.1".into()])
-        );
+        origins.child("box").write(Verb::Set, &Value::Null);
+        assert!(origins.get("box").unwrap().get("list").is_none());
+        origins.child("box").child("list").write(Verb::Set, &next);
+        assert!(!origins.retain_hidden("", &["list.1".into()]));
     }
 }

@@ -11,11 +11,34 @@ impl Scope<'_> {
             return;
         }
         if let Some(bundle) = &self.pending.bundle {
+            for row in &bundle.trace {
+                if row.verb == crate::Verb::Append
+                    && let Some(Value::Array(tail)) = bundle.overwrite.get(&row.path)
+                    && let Some(Value::Array(list)) = self.pending.saved_edit(&row.path)
+                {
+                    self.guard_append(&row.path, list.len().saturating_sub(tail.len()), tail);
+                }
+            }
             for (k, patch) in &bundle.updates {
                 if let Some(result) = self.pending.saved_edit(k) {
                     self.guard_merge(k, self.base.get(k), patch, result, keys.contains(k));
                 }
             }
+        }
+    }
+
+    pub(super) fn guard_append(&self, key: &str, start: usize, tail: &[Value]) {
+        if start == 0 || self.hidden.is_empty() {
+            return;
+        }
+        let masks = self.ctx.hidden();
+        for (i, item) in tail.iter().enumerate() {
+            self.guard_move(
+                &format!("{key}.{i}"),
+                &format!("{key}.{}", start + i),
+                item,
+                &masks,
+            );
         }
     }
 

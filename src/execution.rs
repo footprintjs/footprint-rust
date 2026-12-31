@@ -452,7 +452,11 @@ pub(crate) fn drive_with(
             machine.visits = p.visit_counts;
             machine.frames = Arc::unwrap_or_clone(p.frames);
             if p.settings.get("mergeRules").is_none() {
-                for key in migration::restore(&mut machine.frames, &machine.root.hidden())? {
+                let masks = machine.root.hidden();
+                if !machine.root.options.recording {
+                    migration::protect_unrecorded(&machine.root, &masks);
+                }
+                for key in migration::restore(&mut machine.frames, &masks)? {
                     machine.root.hide(&key);
                 }
             }
